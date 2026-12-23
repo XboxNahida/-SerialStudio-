@@ -1,4 +1,4 @@
-param([switch]$TestPackage)
+param([switch]$TestPackage, [string]$ReleaseDirectory = 'release')
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 $workspace = [IO.Path]::GetFullPath((Join-Path $project 'build\installer'))
@@ -37,7 +37,7 @@ function Check-Installed {
         $file = Join-Path $install $entry.path
         if (!(Test-Path -LiteralPath $file) -or (Get-FileHash -LiteralPath $file).Hash -ne $entry.sha256) { throw "安装文件哈希错误：$($entry.path)" }
     }
-    $origin = (Get-FileHash -LiteralPath (Join-Path $project 'release\SerialStudio.exe')).Hash
+    $origin = (Get-FileHash -LiteralPath (Join-Path (Join-Path $project $ReleaseDirectory) 'SerialStudio.exe')).Hash
     if ((Get-FileHash -LiteralPath (Join-Path $install 'SerialStudio.exe')).Hash -ne $origin) { throw '安装 EXE 与 release 不一致' }
     Write-Output "通过：$($manifest.Count) 个安装文件的 SHA256、版本与卸载注册"
 }

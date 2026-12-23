@@ -80,6 +80,8 @@ TestCase {
         compare(field("parserMode").currentIndex,1);compare(network.last.mode,1)
         page.backend=serial;page.scope="serial";wait(40)
         compare(field("parserHead").text,"AA BB");compare(serial.activity,0);compare(network.activity,0)
+        compare(serial.configured,1,"切回串口时不得重置在线分帧缓存")
+        compare(serial.last.head,"AB CD","未应用的草稿不能替换在线规则")
     }
     function test_dataRulesRestoreAndNoFileActivity(){
         settings.saved={"data/serial/format":3,"data/serial/schema":"[{\"name\":\"x\",\"offset\":0,\"type\":\"u8\"}]","data/serial/enabled":false}

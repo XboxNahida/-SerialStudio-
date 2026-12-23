@@ -4,8 +4,9 @@ import QtQuick.Layouts
 import QtQuick.Dialogs
 import "../components" as C
 
-ScrollView {
+Item {
     id: root
+    objectName: "settingsPage"
     required property var backend
     property var updater: null
     property var catalog: null
@@ -14,32 +15,37 @@ ScrollView {
     property var settings: null
     property var systemProxy: null
     property var toolManager: null
-    property bool toolAdvanced: false
+    property string expandedTool: ""
     property string selectedTool: ""
     property var pendingTool: ({})
     property string focusedTool: ""
     property bool canReturn: false
     signal returnRequested()
     property bool detailed: false
+    property bool restoreOnStartup: false
+    property string recentCaption: ""
+    property string recentTime: ""
+    property int consoleFontSize: 14
+    property int section: 0
+    readonly property alias sectionScroll: contentScroll
+    signal startupPreferenceRequested(bool value)
+    signal consoleFontSizeRequested(int value)
+    signal densityToggleRequested()
     signal themeToggleRequested()
-    clip: true
-    topPadding:canReturn?42:0
-    contentWidth: availableWidth
-    C.ActionButton {
-        parent:root;z:10;anchors {right:parent.right;top:parent.top;rightMargin:12;topMargin:6}
-        objectName:"returnFromTools";visible:root.canReturn;text:"返回刚才页面";onClicked:root.returnRequested()
-    }
-    function showUpdates(){contentItem.contentY=0}
+    function selectSection(index) {section=index;contentScroll.contentItem.contentY=0}
+    function showNavigation(){selectSection(0)}
+    function showUpdates(){selectSection(3)}
     function showTools(componentId) {
+        selectSection(2)
         focusedTool=componentId || ""
         if(toolManager)toolManager.refresh()
         Qt.callLater(function(){
             let target=toolsPanel.y
             for(let i=0;i<toolRows.count;i++) {
                 const row=toolRows.itemAt(i)
-                if(row && row.modelData.id===root.focusedTool){target+=row.y+12;break}
+                if(row && row.modelData.id===root.focusedTool){target+=toolColumn.y+row.y;break}
             }
-            root.contentItem.contentY=Math.max(0,Math.min(target,root.contentItem.contentHeight-root.availableHeight))
+            if(root.section===2)contentScroll.contentItem.contentY=Math.max(0,Math.min(target,contentScroll.contentItem.contentHeight-contentScroll.availableHeight))
         })
     }
     FileDialog {
@@ -58,19 +64,77 @@ ScrollView {
         onAccepted: if(root.toolManager)root.toolManager.install(root.pendingTool.id)
     }
     ColumnLayout {
-        width: root.availableWidth; spacing: 16
-        C.UpdateSettings {objectName:"updateSettingsPanel";Layout.fillWidth:true;updater:root.updater;catalog:root.catalog;catalogUpdater:root.catalogUpdater;appVersion:root.appVersion}
+        anchors.fill: parent; anchors.margins: 12; spacing: 12
+        RowLayout {
+            Layout.fillWidth: true
+            ColumnLayout {
+                Layout.fillWidth: true; spacing: 3
+                Text {text:"设置与偏好";color:C.Theme.text;font.pixelSize:24;font.weight:Font.DemiBold}
+                Text {text:"选择启动方式、外观与工具管理。";color:C.Theme.muted;font.pixelSize:12}
+            }
+            C.ActionButton {objectName:"returnFromTools";visible:root.canReturn;text:"返回刚才页面";onClicked:root.returnRequested()}
+        }
+        RowLayout {
+            Layout.fillWidth: true; Layout.fillHeight: true; spacing: 12
+            C.Panel {
+                Layout.preferredWidth: 164; Layout.fillHeight: true
+                ColumnLayout {
+                    anchors.fill:parent;anchors.margins:8;spacing:5
+                    Repeater {
+                        model:["启动与导航","外观与显示","工具链","更新与指令库","代理与数据"]
+                        C.ActionButton {
+                            required property int index
+                            required property string modelData
+                            objectName:"settingsSection"+index
+                            Layout.fillWidth:true;implicitHeight:36;text:modelData
+                            primary:root.section===index;onClicked:root.selectSection(index)
+                        }
+                    }
+                    Item {Layout.fillHeight:true}
+                }
+            }
+            ScrollView {
+                id:contentScroll;Layout.fillWidth:true;Layout.fillHeight:true;clip:true;contentWidth:availableWidth
+    ColumnLayout {
+        width: contentScroll.availableWidth; spacing: 12
+        C.Panel {
+            visible:root.section===0;Layout.fillWidth:true;implicitHeight:navigationColumn.implicitHeight+36
+            ColumnLayout {
+                id:navigationColumn;anchors {left:parent.left;right:parent.right;top:parent.top;margins:18} spacing:12
+                Text {text:"启动与导航";color:C.Theme.text;font.pixelSize:18;font.weight:Font.DemiBold}
+                Rectangle {Layout.fillWidth:true;height:1;color:C.Theme.line}
+                RowLayout {
+                    Layout.fillWidth:true
+                    Label {Layout.fillWidth:true;text:"启动时打开上次调试";color:C.Theme.text;font.pixelSize:15}
+                    Switch {
+                        id:restoreSwitch;objectName:"restoreOnStartup";checked:root.restoreOnStartup;Accessible.name:"启动时打开上次调试"
+                        Accessible.description:"下次打开上次的工作页并恢复配置，设备保持断开。"
+                        C.HelpAnchor {target:restoreSwitch;description:restoreSwitch.Accessible.description}
+                        onToggled:root.startupPreferenceRequested(checked)
+                    }
+                }
+                Text {Layout.fillWidth:true;wrapMode:Text.Wrap;text:"关闭时显示四卡首页，由你选择这次要做什么。";color:C.Theme.muted}
+                Rectangle {Layout.fillWidth:true;height:1;color:C.Theme.line}
+                Text {text:"上次使用";color:C.Theme.muted;font.pixelSize:12}
+                Text {Layout.fillWidth:true;elide:Text.ElideRight;textFormat:Text.PlainText;text:root.recentCaption || "还没有最近任务";color:C.Theme.text;font.pixelSize:15}
+                Text {visible:!!text;text:root.recentTime;color:C.Theme.muted;font.pixelSize:12}
+                Rectangle {
+                    Layout.fillWidth:true;implicitHeight:restoreNote.implicitHeight+20;radius:8;color:C.Theme.accentFill
+                    Text {id:restoreNote;anchors.fill:parent;anchors.margins:10;wrapMode:Text.Wrap;color:C.Theme.text;text:"恢复工作页和已保存的草稿。启动后设备保持断开，不会自动发送或传输。"}
+                }
+            }
+        }
+        C.UpdateSettings {visible:root.section===3;objectName:"updateSettingsPanel";Layout.fillWidth:true;updater:root.updater;catalog:root.catalog;catalogUpdater:root.catalogUpdater;appVersion:root.appVersion}
         C.Panel {
             id:toolsPanel;objectName:"toolsSettingsPanel"
-            Layout.fillWidth: true; implicitHeight: toolColumn.implicitHeight+32
+            visible:root.section===2;Layout.fillWidth: true; implicitHeight: toolColumn.implicitHeight+32
             ColumnLayout {
                 id: toolColumn
                 anchors {left:parent.left;right:parent.right;top:parent.top;margins:16}
                 spacing: 10
                 RowLayout {
                     Layout.fillWidth:true
-                    Text {Layout.fillWidth:true;text:"开发工具";color:C.Theme.text;font.pixelSize:18}
-                    C.ActionButton {text:root.toolAdvanced?"收起高级路径":"高级路径";onClicked:root.toolAdvanced=!root.toolAdvanced}
+                    Text {Layout.fillWidth:true;text:"工具链";color:C.Theme.text;font.pixelSize:18}
                     C.ActionButton {text:"刷新";onClicked:if(root.toolManager)root.toolManager.refresh()}
                 }
                 Text {Layout.fillWidth:true;wrapMode:Text.Wrap;color:C.Theme.muted;text:root.toolManager?root.toolManager.status:"工具管理未启用"}
@@ -88,6 +152,7 @@ ScrollView {
                         RowLayout {
                             Layout.fillWidth:true
                             Text {Layout.fillWidth:true;wrapMode:Text.Wrap;color:C.Theme.text;text:toolRow.modelData.name+" · "+(toolRow.modelData.available?"可用":"未找到")+(toolRow.modelData.version?"\n提供版本："+toolRow.modelData.version:"")}
+                            C.ActionButton {objectName:"toolPaths-"+toolRow.modelData.id;text:root.expandedTool===toolRow.modelData.id?"收起路径":"高级路径";onClicked:root.expandedTool=root.expandedTool===toolRow.modelData.id?"":toolRow.modelData.id}
                             C.ActionButton {text:toolRow.modelData.installed?"已部署":toolRow.modelData.required?"下载补齐":"下载";visible:!!toolRow.modelData.url;enabled:root.toolManager && !root.toolManager.busy && !toolRow.modelData.installed;onClicked:{root.pendingTool=toolRow.modelData;toolConfirm.open()}}
                             C.ActionButton {objectName:"toolOfficialButton";text:"官方说明";onClicked:root.toolManager.openOfficial(toolRow.modelData.id)}
                         }
@@ -95,7 +160,7 @@ ScrollView {
                             model:toolRow.modelData.paths
                             delegate: ColumnLayout {
                                 required property var modelData
-                                Layout.fillWidth:true;visible:root.toolAdvanced
+                                Layout.fillWidth:true;visible:root.expandedTool===toolRow.modelData.id
                                 Text {Layout.fillWidth:true;wrapMode:Text.Wrap;color:C.Theme.subtle;font.pixelSize:11;text:modelData.name+"："+(modelData.resolved || "不可用，请选择路径或安装工具")}
                                 RowLayout {
                                     Layout.fillWidth:true
@@ -111,7 +176,7 @@ ScrollView {
             }
         }
         C.Panel {
-            Layout.fillWidth: true; implicitHeight: proxyColumn.implicitHeight+32
+            visible:root.section===4;Layout.fillWidth: true; implicitHeight: proxyColumn.implicitHeight+32
             ColumnLayout {
                 id: proxyColumn
                 anchors { left: parent.left; right: parent.right; top: parent.top; margins: 16 }
@@ -122,44 +187,45 @@ ScrollView {
             }
         }
         C.Panel {
-            Layout.fillWidth: true; implicitHeight: 120
-            RowLayout {
-                anchors.fill: parent; anchors.margins: 24; spacing: 18
-                ColumnLayout {
-                    Text { text: "外观与偏好"; color: C.Theme.text; font.pixelSize: 18; font.weight: Font.DemiBold }
-                    Text { text: "表单、草稿、快捷内容和显示偏好自动保存；启动时保持断开。"; color: C.Theme.muted; font.pixelSize: 12; wrapMode: Text.Wrap; Layout.fillWidth: true }
+            visible:root.section===1;Layout.fillWidth:true;implicitHeight:appearanceColumn.implicitHeight+36
+            ColumnLayout {
+                id:appearanceColumn;anchors {left:parent.left;right:parent.right;top:parent.top;margins:18} spacing:12
+                Text {text:"外观与显示";color:C.Theme.text;font.pixelSize:18;font.weight:Font.DemiBold}
+                RowLayout {
+                    Layout.fillWidth:true
+                    Text {Layout.fillWidth:true;text:"主题";color:C.Theme.text}
+                    C.ActionButton {objectName:"themeButton";text:C.Theme.dark?"切换浅色主题":"切换深色主题";helpText:"立即切换工作台和内置终端的深浅外观。";onClicked:root.themeToggleRequested()}
                 }
-                Item { Layout.fillWidth: true }
-                C.ActionButton { text: C.Theme.dark ? "切换浅色主题" : "切换深色主题"; onClicked: root.themeToggleRequested() }
+                RowLayout {
+                    Layout.fillWidth:true
+                    Text {Layout.fillWidth:true;text:"界面密度";color:C.Theme.text}
+                    C.ActionButton {objectName:"displayStyleButton";text:root.detailed?"详细显示":"简约显示";onClicked:root.densityToggleRequested()}
+                }
+                RowLayout {
+                    Layout.fillWidth:true
+                    Text {Layout.fillWidth:true;text:"终端与收发正文大小";color:C.Theme.text}
+                    SpinBox {objectName:"consoleFontSize";from:12;to:24;value:root.consoleFontSize;onValueModified:root.consoleFontSizeRequested(value)}
+                }
+                Rectangle {
+                    Layout.fillWidth:true;implicitHeight:62;radius:8;color:C.Theme.consoleBg;border.color:C.Theme.line
+                    Text {anchors.left:parent.left;anchors.leftMargin:12;anchors.verticalCenter:parent.verticalCenter;text:"终端预览  /  SerialStudio\n$ pwd";color:C.Theme.text;font.family:"Consolas";font.pixelSize:root.consoleFontSize}
+                }
             }
         }
         C.Panel {
-            visible:root.detailed;Layout.fillWidth: true; implicitHeight: 270
+            visible:root.section===4;Layout.fillWidth: true; implicitHeight: retentionColumn.implicitHeight+32
             ColumnLayout {
-                anchors.fill: parent; anchors.margins: 24; spacing: 14
-                Text { text: "扩展与协议接入"; color: C.Theme.text; font.pixelSize: 18; font.weight: Font.DemiBold }
-                Text {
-                    Layout.fillWidth: true; wrapMode: Text.Wrap; lineHeight: 1.7
-                    text: "支持串口、TCP / UDP，开发板默认 SSH Linux 终端；I²C、SPI、USB 可选来源。\n终端扩展本机 PowerShell / CMD、Android ADB Shell，指令辅助只填入不回车。\n分帧后可配置自定义字段，输出文字和图表，载入完整图片、视频和音频文件。\n文件传输支持 Windows 可见的 USB 磁盘复制和独立 SFTP 上传/下载。\n桥接沿用文本 / JSON 或自定义帧头尾，板端参考随运行包提供。"
-                    color: C.Theme.muted; font.pixelSize: 13
-                }
-                Text { text: "首版采用源码扩展，暂不支持动态加载外部插件。"; color: C.Theme.subtle; font.pixelSize: 11 }
-                Item { Layout.fillHeight: true }
-            }
-        }
-        C.Panel {
-            Layout.fillWidth: true; implicitHeight: 230
-            ColumnLayout {
-                anchors.fill: parent; anchors.margins: 24; spacing: 14
-                Text { text: "运行与数据说明"; color: C.Theme.text; font.pixelSize: 18; font.weight: Font.DemiBold }
+                id:retentionColumn;anchors {left:parent.left;right:parent.right;top:parent.top;margins:16} spacing:10
+                Text { text: "数据与配置"; color: C.Theme.text; font.pixelSize: 18; font.weight: Font.DemiBold }
                 Text {
                     Layout.fillWidth: true; wrapMode: Text.Wrap; lineHeight: 1.8
-                    text: "• 串口与网络在独立工作线程运行；Qt 交互终端通过 ConPTY / VT 屏幕运行。\n• 终端保留 1000 条、报文保留 500 条；单条字节显示最多 4096 字节。\n• 快捷内容不设条数限制；日志与终端滚动历史有内存上限。\n• 51、STM32、RK3588 的实际波特率由设备与驱动决定。\n• 配置目录："+(root.settings?root.settings.directory:"未启用")
+                    text: "收发记录保留 1000 条，有效报文保留 500 条，单条字节显示最多 4096 字节。导出仅包含仍保留的记录。\n配置目录："+(root.settings?root.settings.directory:"未启用")
                     color: C.Theme.muted; font.pixelSize: 12
                 }
-                Item { Layout.fillHeight: true }
             }
         }
-        Text { text: "SERIAL STUDIO  /  " + root.appVersion + "    ·    Qt Quick + C++    ·    界面风格参考 EvolveUI"; color: C.Theme.subtle; font.pixelSize: 11; Layout.topMargin: 6 }
+    }
+            }
+        }
     }
 }

@@ -7,6 +7,7 @@ import "../components" as C
 
 Item {
     id: root
+    objectName:"boardPage"
     required property var controller
     required property var serialBackend
     required property var networkBackend
@@ -15,15 +16,96 @@ Item {
     property var discovery: null
     property var toolManager: null
     signal toolSettingsRequested(string componentId)
+    signal serialReturnRequested()
+    signal consoleZoomRequested(int value)
     property bool detailed: false
     property bool advanced: false
+    property int consoleFontSize: 14
     property string pendingAdbSerial: ""
     property string selectedPort: ""
     readonly property bool interactive: bus.currentIndex===3
+    property int lastPeripheral: 0
+    function showTerminal() {bus.currentIndex=3}
+    function showPeripherals() {if(interactive)bus.currentIndex=lastPeripheral}
+    readonly property bool configReady: !settings || boardForm.ready
+    property bool terminalModeChosen: false
+    property bool choosingTerminalMode: false
+    property bool pickingNewTerminal: false
+    property bool terminalSearching: false
+    property string pasteSession: ""
+    property string pasteError: ""
+    property bool handoffAttempt: false
+    property var pasteOwner: null
+    property string pasteOriginal: ""
+    property string pasteInitial: ""
+    readonly property bool terminalPicker: interactive && (pickingNewTerminal || (!terminal?.active && !terminal?.canReopen && (!terminalModeChosen || choosingTerminalMode)))
+    readonly property string terminalTarget: terminal && terminal.targetTitle ? terminal.targetTitle :
+        terminal && terminal.active && terminal.connectionSummary ? terminal.connectionSummary.split(" · 系统路由")[0] :
+        terminalTransport==="serial" ? selectedPort || "未选择端口" : terminalTransport==="adb" ? pendingAdbSerial || "未选择 ADB 设备" :
+        terminalTransport==="ssh" ? sshHost.text ? sshUser.text+"@"+sshHost.text : "未设置 SSH 主机" : terminalMode.currentText
+    readonly property string terminalTaskStatus: (terminalTransport==="ssh"?"SSH":terminalTransport==="adb"?"ADB":terminalTransport==="serial"?"串口 Shell":"本机终端") +
+        (terminal && terminal.active ? " · 会话运行中" : " · 未打开")
+    readonly property bool terminalOffline: sessionEditable && (
+        terminalTransport==="serial" && !!selectedPort && !serialBackend.ports.some(port=>port.name===selectedPort) ||
+        terminalTransport==="adb" && !!pendingAdbSerial && !!adb && adb.ready && !adb.scanning &&
+        !adb.devices.some(device=>device.serial===pendingAdbSerial && device.state==="device"))
+    signal terminalUsed(string target, string sessionId, var selection)
+    signal peripheralsUsed(string target, var selection)
+    function rememberTerminal() {
+        if(!terminal?.active)return
+        terminalUsed(terminalTarget,terminal.sessionId || "",terminal.targetSelection || {system:terminalMode.currentIndex,transport:terminalTransport,
+            presentation:presentation.currentIndex, host:sshHost.text,user:sshUser.text,sshPort:sshPort.text,
+            serial:pendingAdbSerial,port:selectedPort,baud:terminalBaud.text})
+    }
+    function restoreTerminalTask(selection, sessionId) {
+        showTerminal()
+        if(sessionId && controller && typeof controller.selectTerminalSession==="function" && controller.selectTerminalSession(sessionId))return
+        if(!selection || !Number.isInteger(selection.system) || selection.system<0 || selection.system>3 ||
+                ["local","ssh","adb","serial"].indexOf(selection.transport)<0)return
+        terminalModeChosen=true;choosingTerminalMode=false
+        if(terminal && (terminal.active || terminal.canReopen)) {
+            if(!controller || typeof controller.newTerminal!=="function")return
+            controller.newTerminal()
+        }
+        terminalMode.currentIndex=selection.system
+        const index=connectionOptions.findIndex(option=>option.value===selection.transport)
+        if(index>=0)terminalConnection.currentIndex=index
+        if(selection.transport!=="serial" && (selection.presentation===0 || selection.presentation===1))presentation.currentIndex=selection.presentation
+        if(selection.transport==="ssh") {
+            if(typeof selection.host==="string")sshHost.text=selection.host
+            if(typeof selection.user==="string")sshUser.text=selection.user
+            if(typeof selection.sshPort==="string")sshPort.text=selection.sshPort
+        }
+        if(selection.transport==="adb" && typeof selection.serial==="string")selectAdbSerial(selection.serial,true)
+        if(selection.transport==="serial") {
+            if(typeof selection.port==="string")selectedPort=selection.port
+            if(typeof selection.baud==="string")terminalBaud.text=selection.baud
+        }
+    }
+    function restorePeripheralsTask(selection) {
+        if(!selection || (controller && controller.busy))return
+        if(Number.isInteger(selection.bus) && selection.bus>=0 && selection.bus<3)bus.currentIndex=selection.bus
+        if(Number.isInteger(selection.source) && selection.source>=0 && selection.source<3)source.currentIndex=selection.source
+    }
+    Connections {target:bus;function onCurrentIndexChanged(){if(bus.currentIndex>=0 && bus.currentIndex<3)root.lastPeripheral=bus.currentIndex}}
     readonly property var connectionOptions: terminalMode.currentIndex===0 ? [{label:"网络 · SSH",value:"ssh"},{label:"USB / 网络 · ADB",value:"adb"},{label:"有线 · 串口",value:"serial"}] : terminalMode.currentIndex===3 ? [{label:"USB / 网络 · ADB",value:"adb"},{label:"网络 · SSH",value:"ssh"},{label:"有线 · 串口",value:"serial"}] : [{label:"本机终端",value:"local"},{label:"网络 · SSH",value:"ssh"},{label:"有线 · 串口",value:"serial"}]
     readonly property string terminalTransport: connectionOptions[terminalConnection.currentIndex] ? connectionOptions[terminalConnection.currentIndex].value : ""
     readonly property bool showSshConfig: interactive ? terminalTransport==="ssh" && sessionEditable : source.currentIndex===2
-    readonly property bool sessionEditable: !interactive || !root.terminal || !root.terminal.active
+    readonly property bool sessionEditable: !interactive || !root.terminal || !root.terminal.active && !root.terminal.canReopen && !root.controller?.serialHandoffPending
+    readonly property bool ownSerialPort: terminalTransport==="serial" && !!selectedPort && serialBackend.connected &&
+        serialBackend.portName.toUpperCase()===selectedPort.toUpperCase()
+    readonly property var previousTerminalTarget: terminal?.targetSelection || ({})
+    readonly property bool reopenNeedsHandoff: terminal?.canReopen===true && previousTerminalTarget.transport==="serial" &&
+        !!previousTerminalTarget.port && serialBackend.connected && serialBackend.portName.toUpperCase()===previousTerminalTarget.port.toUpperCase()
+    readonly property bool externalTerminal: !!terminal && terminal.active && terminal.embedded===false
+    readonly property bool terminalHasScreen: canInteract || !!terminal && !!terminal.canReopen && terminal.embedded===true
+    function chooseTerminalMode(kind) {
+        if(pickingNewTerminal && controller){pickingNewTerminal=false;controller.newTerminal()}
+        terminalMode.currentIndex=kind==="local" ? 1 : kind==="adb" ? 3 : 0
+        terminalConnection.currentIndex=connectionOptions.findIndex(option=>option.value===kind)
+        terminalModeChosen=true;choosingTerminalMode=false
+        if(settings)settings.setValue("board/terminalChoice",kind)
+    }
     function selectAdbSerial(serial,save) {
         pendingAdbSerial=serial || ""
         if(root.adb)root.adb.selectedSerial=pendingAdbSerial
@@ -52,14 +134,9 @@ Item {
             panel.localError=""
         } catch(error) {panel.localError="无法填入："+error.message}
     }
-    function fillTerminalQuick(entry,panel) {
-        if(entry.interaction==="editor-key"){panel.localError="编辑器按键请在指令助手中发送，此处只填入普通文本。";return}
-        if(entry.hex){panel.localError="终端不接受 HEX 快捷内容，请改用单行文本指令。";return}
-        if(!root.terminal || root.terminal.mode!==terminalMode.currentIndex){panel.localError="请先打开所选系统的终端。";return}
-        if(root.terminal.fill(entry.text || ""))panel.localError=entry.newline ? "已填入文本；换行未投递，请核对后自行按回车。" : ""
-    }
     function useDevice(device) {
         bus.currentIndex=3
+        terminalModeChosen=true;choosingTerminalMode=false
         if(device.type==="adb"){
             const config=device.config || device
             terminalMode.currentIndex=3
@@ -74,6 +151,8 @@ Item {
         settings: root.settings; scope: "board"
         onRestored: {
             if(bus.currentIndex<0 || bus.currentIndex>=3)bus.currentIndex=3
+            root.terminalModeChosen=!!root.settings && (root.settings.value("board/terminalChoice",null)!==null ||
+                root.settings.value("board/terminal",null)!==null)
             root.restoreAdbSelection()
             root.restoreTerminal()
         }
@@ -103,10 +182,37 @@ Item {
             for(let i=0;i<connectionOptions.length;i++)if(connectionOptions[i].value===protocol)terminalConnection.currentIndex=i
         }
     }
-    onTerminalChanged: restoreTerminal()
+    function clearTerminalTransient() {
+        terminalSearching=false;pasteError="";terminalView.clearSearch()
+        if(pasteDialog.visible)pasteDialog.close()
+    }
+    onTerminalChanged: {restoreTerminal();clearTerminalTransient()}
     onInteractiveChanged: if(interactive)restoreTerminal()
     onTerminalTransportChanged: if(terminalTransport==="serial")presentation.currentIndex=0
     readonly property bool canInteract: terminal && terminal.active && terminal.embedded===true
+    Connections {
+        target:root.terminal;ignoreUnknownSignals:true
+        function onChanged(){
+            if(pasteDialog.visible && (!root.canInteract || root.terminal.sessionId!==root.pasteSession))pasteDialog.close()
+        }
+    }
+    function focusTerminal() {
+        if(root.visible && root.interactive && root.terminalHasScreen && !root.terminalSearching && !boardDrawer.visible && !pasteDialog.visible)
+            terminalView.forceActiveFocus()
+    }
+    function startTerminalSearch() {
+        if(!terminalHasScreen)return
+        terminalSearching=true
+        terminalView.findText(terminalSearchInput.text)
+        terminalSearchInput.forceActiveFocus()
+        terminalSearchInput.selectAll()
+    }
+    function stopTerminalSearch() {
+        terminalSearching=false;terminalView.clearSearch();terminalView.backToLive()
+        Qt.callLater(focusTerminal)
+    }
+    onCanInteractChanged: if(canInteract)Qt.callLater(focusTerminal)
+    onVisibleChanged: if(visible && canInteract)Qt.callLater(focusTerminal)
     readonly property var adb: terminal ? terminal.adb : null
     onAdbChanged: if(root.adb && pendingAdbSerial)root.adb.selectedSerial=pendingAdbSerial
     Connections {
@@ -125,7 +231,13 @@ Item {
     function sshConfig() { return {host:sshHost.text, user:sshUser.text, port:Number(sshPort.text), key:sshKey.text,presentation:presentation.currentIndex===0?"qt":"computer"} }
     function openTerminal() {
         if(!root.controller)return
-        if(!interactive || (terminalMode.currentIndex===0 && terminalTransport==="ssh")){root.controller.openTerminal(sshConfig());return}
+        if(interactive && terminalPicker)return
+        handoffAttempt=false
+        if(interactive && ownSerialPort){showSerialHandoff(selectedPort,terminalMode.currentIndex);return}
+        if(!interactive || (terminalMode.currentIndex===0 && terminalTransport==="ssh")){
+            if(root.controller.openTerminal(sshConfig()) && interactive && terminal)rememberTerminal()
+            return
+        }
         if(!terminal)return
         let config={transport:terminalTransport,presentation:presentation.currentIndex===0?"qt":"computer"}
         if(terminalTransport==="ssh")config=Object.assign(sshConfig(),config)
@@ -135,7 +247,14 @@ Item {
         }
         if(terminalTransport==="serial")Object.assign(config,{port:selectedPort,baud:Number(terminalBaud.text),dataBits:8-terminalBits.currentIndex,
             parity:[0,2,3,4,5][terminalParity.currentIndex],stopBits:[1,2,3][terminalStop.currentIndex],flow:terminalFlow.currentIndex,presentation:"qt"})
-        terminal.open(terminalMode.currentIndex,config)
+        if(terminal.open(terminalMode.currentIndex,config))rememberTerminal()
+    }
+    function showSerialHandoff(port,mode) {
+        handoffDialog.session=serialBackend.sessionId || "";handoffDialog.port=port;handoffDialog.mode=mode;handoffDialog.open()
+    }
+    Connections {
+        target:root.controller;ignoreUnknownSignals:true
+        function onHandoffChanged(){if(root.handoffAttempt && !root.controller.serialHandoffPending && root.terminal?.active)root.rememberTerminal()}
     }
     function fillSystemOverview() {
         if(root.terminal && root.terminal.active)root.terminal.fill([
@@ -144,7 +263,69 @@ Item {
             "ver & systeminfo & ipconfig",
             "getprop ro.product.model; uname -a; id; ip addr"][terminalMode.currentIndex])
     }
-    CommandAssistant { id: assistant; controller: root.terminal; repository: root.quickCommands; selectedMode: terminalMode.currentIndex }
+    readonly property int commandSystem: root.previousTerminalTarget.system ?? terminalMode.currentIndex
+    CommandAssistant { id: assistant; controller: root.terminal; repository: root.quickCommands; selectedMode:root.commandSystem;targetLabel:root.terminalTarget }
+    TerminalCommandsPanel {
+        id:commandsPanel;controller:root.terminal;repository:root.quickCommands;selectedMode:root.commandSystem;targetLabel:root.terminalTarget
+        onFullLibraryRequested:assistant.showFor(root.commandSystem)
+        onClosed:Qt.callLater(root.focusTerminal)
+    }
+    Dialog {
+        id:closeTerminalDialog;title:"删除终端标签？";modal:true;anchors.centerIn:Overlay.overlay;width:Math.min(460,root.width-32)
+        standardButtons:Dialog.Ok | Dialog.Cancel
+        property var target: null
+        onAboutToShow:target=root.terminal
+        onAccepted:if(root.terminal===target && !target.active)root.controller.closeTerminal(root.controller.terminalIndex)
+        contentItem:Text {wrapMode:Text.Wrap;color:C.Theme.text;text:"该标签的保留输出将被移除。"}
+    }
+    Dialog {
+        id:handoffDialog;objectName:"terminalSerialHandoff";title:"串口正在收发工作台使用"
+        modal:true;anchors.centerIn:Overlay.overlay;width:Math.min(500,root.width-32)
+        property string session
+        property string port
+        property int mode
+        contentItem:ColumnLayout {
+            Text {Layout.fillWidth:true;wrapMode:Text.Wrap;color:C.Theme.text;text:handoffDialog.port+" 将先断开串口收发和定时发送，再用原通信参数打开串口 Shell。原记录保留；交接间隙的数据无法恢复。"}
+            RowLayout {
+                Item {Layout.fillWidth:true}
+                C.ActionButton {text:"取消";onClicked:handoffDialog.close()}
+                C.ActionButton {text:"返回原会话";onClicked:{handoffDialog.close();root.serialReturnRequested()}}
+                C.ActionButton {
+                    objectName:"confirmSerialHandoff";text:"交接并打开";primary:true
+                    enabled:!!handoffDialog.session && root.serialBackend.sessionId===handoffDialog.session
+                    onClicked:{root.handoffAttempt=true;root.controller.handoffSerial(handoffDialog.port,handoffDialog.session,handoffDialog.mode);handoffDialog.close()}
+                }
+            }
+        }
+    }
+    Dialog {
+        id:pasteDialog;objectName:"terminalPasteDialog";title:"粘贴前检查"
+        modal:true;anchors.centerIn:Overlay.overlay;width:Math.min(570,root.width-32)
+        onClosed:{terminalView.cancelPaste();root.pasteOriginal="";root.pasteInitial="";pasteEdit.text="";Qt.callLater(root.focusTerminal)}
+        contentItem:ColumnLayout {
+            spacing:8
+            Text {Layout.fillWidth:true;wrapMode:Text.Wrap;color:C.Theme.text;text:"目标："+root.terminalTarget+" · "+pasteEdit.text.replace(/\r\n|\r/g,"\n").replace(/\n$/,"").split("\n").length+" 行 · "+(/[\r\n]$/.test(pasteEdit.text)?"含末尾换行":"无末尾换行")}
+            ScrollView {
+                Layout.fillWidth:true;Layout.preferredHeight:130;contentWidth:availableWidth;clip:true
+                TextArea {id:pasteEdit;objectName:"terminalPasteText";textFormat:TextEdit.PlainText;selectByMouse:true;wrapMode:TextEdit.WrapAnywhere;color:C.Theme.text;font.family:"Consolas";background:Rectangle {color:C.Theme.consoleBg;border.color:C.Theme.line;radius:7}}
+            }
+            Text {Layout.fillWidth:true;wrapMode:Text.Wrap;color:C.Theme.orange;text:"粘贴含换行的文本可能立即执行前面的行。请先核对内容。"}
+            RowLayout {
+                Layout.fillWidth:true
+                CheckBox {id:stripPaste;objectName:"terminalStripPaste";text:"去掉末尾换行";palette.windowText:C.Theme.text}
+                Item {Layout.fillWidth:true}
+                C.ActionButton {text:"取消";onClicked:pasteDialog.close()}
+                C.ActionButton {
+                    objectName:"terminalConfirmPaste";primary:true;text:stripPaste.checked?"去掉末尾换行后粘贴":"按原文粘贴"
+                    enabled:!!pasteEdit.text && root.canInteract && root.terminal===root.pasteOwner && root.terminal.sessionId===root.pasteSession
+                    onClicked:{
+                        terminalView.confirmPaste(pasteEdit.text===root.pasteInitial?root.pasteOriginal:pasteEdit.text,stripPaste.checked)
+                        pasteDialog.close()
+                    }
+                }
+            }
+        }
+    }
     function request() {
         if (bus.currentIndex === 0)
             return {bus:"i2c", op:"transfer", device:Number(i2cBus.text), address:parseInt(address.text,16), tx:tx.text, read:Number(readCount.text)}
@@ -254,7 +435,7 @@ Item {
                     }
                     C.SelectBox {id:terminalConnection;objectName:"terminalConnection";visible:root.interactive;Layout.fillWidth:true;model:root.connectionOptions;textRole:"label";enabled:root.sessionEditable}
                     RowLayout {
-                        C.SelectBox { id:presentation; objectName:"terminalPresentation"; visible:root.interactive; Layout.fillWidth:true; model:["Qt 内置交互终端","电脑终端窗口"]; enabled:root.sessionEditable && root.terminalTransport!=="serial" }
+                        C.SelectBox { id:presentation; objectName:"terminalPresentation"; visible:root.interactive && root.advanced && root.terminalTransport!=="serial"; Layout.fillWidth:true; model:["Qt 内置交互终端","电脑终端窗口"]; enabled:root.sessionEditable }
                         C.ActionButton { objectName:"boardAdvancedButton";text:root.advanced?"收起高级":"高级"; implicitHeight:30; onClicked:root.advanced=!root.advanced }
                     }
                     Text { visible:root.interactive && !root.sessionEditable; Layout.fillWidth:true; text:"当前会话已连接。更改连接请先关闭会话，或点击主界面“新建终端”。"; wrapMode:Text.Wrap; color:C.Theme.accent; font.pixelSize:11 }
@@ -319,7 +500,11 @@ Item {
                     }
                     Text { objectName: "adbStatus"; visible: root.interactive && root.terminalTransport==="adb" && root.sessionEditable; Layout.fillWidth: true; wrapMode: Text.Wrap; text: root.adb ? root.adb.status : "ADB 检测未加载"; color: root.adb && root.adb.ready ? C.Theme.accent : C.Theme.muted; font.pixelSize: 11 }
                     C.AdbNetwork {visible:root.interactive && root.terminalTransport==="adb" && root.sessionEditable;Layout.fillWidth:true;adb:root.adb;settings:root.settings;scope:"board/adbNetwork";editable:root.sessionEditable}
-                    Text { visible: root.interactive && root.terminalTransport==="adb" && root.sessionEditable && text.length>0; Layout.fillWidth: true; text: root.adb ? root.adb.resolvedPath : ""; elide: Text.ElideMiddle; color: C.Theme.subtle; font.pixelSize: 10; ToolTip.visible: pathMouse.containsMouse; ToolTip.text: text; MouseArea { id: pathMouse; anchors.fill: parent; hoverEnabled: true } }
+                    Text {
+                        id:adbPathLabel;visible:root.interactive && root.terminalTransport==="adb" && root.sessionEditable && text.length>0
+                        Layout.fillWidth:true;text:root.adb ? root.adb.resolvedPath : "";elide:Text.ElideMiddle;color:C.Theme.subtle;font.pixelSize:10
+                        C.HelpAnchor {target:adbPathLabel;description:adbPathLabel.truncated?adbPathLabel.text:""}
+                    }
                     Text { Layout.fillWidth: true; wrapMode: Text.Wrap; text: root.terminalTransport==="ssh" ? "SSH 支持网线、Wi-Fi、USB 网络；目标需开启 SSH 服务。可交互认证，首次登录请核对指纹；总线操作另外需要密钥。" : root.terminalTransport==="adb" ? "每 3 秒检测 USB / 网络 ADB；保留所选设备，断线不切换到其他板。Android 需调试授权，Linux 需开放 adbd；无线调试先配对再连接。" : root.terminalTransport==="serial" ? "串口仅传输交互字节，系统选择决定指令库；波特率及格式须与设备一致。" : "在 Windows 本机运行所选 Shell；指令库分别匹配 PowerShell / CMD 语法。"; color: C.Theme.subtle; font.pixelSize: 10; lineHeight: 1.3 }
                     Flow {
                         visible: root.interactive && (root.advanced || root.detailed); Layout.fillWidth: true; spacing: 5
@@ -342,7 +527,7 @@ Item {
         }
     }
     ColumnLayout {
-        anchors.fill:parent;spacing:6
+        anchors.fill:parent;spacing:6;visible:!root.terminalPicker
         C.ToolHint {
             objectName:"terminalToolHint";Layout.fillWidth:true;manager:root.toolManager
             tools:root.interactive?(root.terminalTransport==="ssh"?["ssh"]:root.terminalTransport==="adb"?["adb"]:[]):source.currentIndex===2?["ssh"]:[]
@@ -351,22 +536,95 @@ Item {
         }
         RowLayout {
             Layout.fillWidth:true;spacing:5
-            C.ActionButton {objectName:"boardDrawerButton";text:"配置";implicitHeight:30;onClicked:boardDrawer.open()}
-            C.ActionButton {objectName:"boardExecuteButton";visible:!root.interactive;implicitHeight:30;primary:true;text:root.controller && root.controller.busy?"等待响应…":"执行板端操作";enabled:!root.interactive && root.controller!==null && !root.controller.busy;onClicked:root.controller.execute(source.currentIndex,root.sshConfig(),root.request())}
+            C.ActionButton {objectName:"boardDrawerButton";text:root.interactive?"高级":"配置";implicitHeight:30;onClicked:{if(root.interactive)root.advanced=true;boardDrawer.open()}}
+            C.ActionButton {objectName:"boardExecuteButton";visible:!root.interactive;implicitHeight:30;primary:true;text:root.controller && root.controller.busy?"等待响应…":"执行板端操作";enabled:!root.interactive && root.controller!==null && !root.controller.busy;onClicked:{
+                if(root.controller.execute(source.currentIndex,root.sshConfig(),root.request()))root.peripheralsUsed(bus.currentText+" · "+source.currentText,{bus:bus.currentIndex,source:source.currentIndex})
+            }}
             C.ActionButton {text:"停止等待";visible:root.controller!==null && root.controller.busy;implicitHeight:30;onClicked:root.controller.cancel()}
             C.ActionButton {
-                objectName:"sshTerminalButton";visible:root.interactive || root.showSshConfig;implicitHeight:30
-                text:root.terminal && root.terminal.active ? (root.terminal.embedded?"关闭终端":"解除控制") : "打开终端"
+                objectName:"sshTerminalButton";implicitHeight:30
+                helpText:root.terminal?.canReopen?"用原配置开启新会话。上次输入不会重发。":"按当前选择打开终端；不会自动发送命令。"
+                visible:root.interactive ? !root.terminal?.active : root.showSshConfig
+                text:root.terminal?.canReopen ? "用原配置重新打开" : root.terminalTransport==="serial" && root.ownSerialPort ? "端口已占用…" : "打开终端"
                 primary:!root.terminal || !root.terminal.active;danger:root.terminal && root.terminal.active
-                enabled:root.controller !== null && (root.terminal && root.terminal.active || (!root.controller.busy && (!root.interactive || root.terminalTransport!=="adb" || (root.adb && root.adb.ready && !root.adb.scanning))))
-                onClicked:root.terminal && root.terminal.active ? root.terminal.close() : root.openTerminal()
+                enabled:root.controller !== null && !root.controller.busy && !root.controller.serialHandoffPending &&
+                    (root.terminal?.canReopen || !root.interactive || (!root.terminalOffline &&
+                    (root.terminalTransport==="adb" ? !!root.adb && root.adb.ready && !root.adb.scanning :
+                     root.terminalTransport==="ssh" ? !!sshHost.text.trim() && !!sshUser.text.trim() :
+                     root.terminalTransport==="serial" ? !!root.selectedPort && terminalBaud.acceptableInput : true)))
+                onClicked:{
+                    if(root.reopenNeedsHandoff)root.showSerialHandoff(root.previousTerminalTarget.port,root.previousTerminalTarget.system)
+                    else if(root.terminal?.canReopen){root.handoffAttempt=false;if(root.controller.reopenTerminal())root.rememberTerminal()}
+                    else root.openTerminal()
+                }
             }
-            C.ActionButton {objectName:"newTerminalButton";text:"＋ 新建终端";implicitHeight:30;onClicked:{if(root.controller){root.controller.newTerminal();bus.currentIndex=3;boardDrawer.open()}}}
+            C.ActionButton {objectName:"newTerminalButton";visible:root.interactive;text:"＋ 新建终端";implicitHeight:30;enabled:!root.controller?.serialHandoffPending;onClicked:root.pickingNewTerminal=true}
             Item {Layout.fillWidth:true}
-            C.ActionButton {objectName:"commandAssistantButton";text:"指令辅助";implicitHeight:30;onClicked:assistant.showFor(terminalMode.currentIndex)}
+            C.ActionButton {objectName:"commandAssistantButton";visible:root.interactive;text:"常用指令";implicitHeight:30;onClicked:commandsPanel.open()}
+            C.ActionButton {objectName:"terminalSearchButton";visible:root.interactive && root.terminalHasScreen;text:"查找";implicitHeight:30;helpText:"只在本会话已保留的输出中查找，不把搜索词发给设备。";onClicked:root.startTerminalSearch()}
+            C.ActionButton {
+                objectName:"interruptTerminal";visible:root.interactive && root.canInteract;text:"中断 Ctrl+C";implicitHeight:30
+                helpText:"向当前会话发送 Ctrl+C，不关闭终端。是否停止由前台程序决定。"
+                onClicked:{root.terminal.sendKey("ctrlC");root.focusTerminal()}
+            }
+            C.ActionButton {
+                objectName:"terminalSessionMore";visible:root.interactive;text:"⋯";implicitWidth:40;implicitHeight:30;Accessible.name:"终端会话操作"
+                helpText:"查看当前会话可用的断开、清屏和显示选项。"
+                onClicked:terminalMenu.popup()
+                Menu {
+                    id:terminalMenu
+                    MenuItem {objectName:"disconnectTerminal";text:root.externalTerminal?"解除对独立窗口的控制":"断开会话";visible:root.terminal?.active===true;onTriggered:root.terminal.close()}
+                    MenuItem {text:"删除此标签及输出";visible:root.terminal?.canReopen===true;onTriggered:closeTerminalDialog.open()}
+                    MenuItem {objectName:"clearTerminalButton";text:"清空当前显示";enabled:root.terminalHasScreen;onTriggered:root.terminal.clearDisplay()}
+                    MenuItem {text:"复制选区";enabled:root.terminalHasScreen;onTriggered:terminalView.copy()}
+                    MenuItem {text:"粘贴";enabled:root.canInteract;onTriggered:terminalView.paste()}
+                    MenuItem {text:"填入系统概览指令";enabled:root.terminal?.active===true;onTriggered:root.fillSystemOverview()}
+                }
+            }
         }
+        RowLayout {
+            visible:root.interactive && root.sessionEditable;Layout.fillWidth:true
+            Text {text:({"local":"本机终端","ssh":"SSH 终端","adb":"ADB Shell","serial":"串口 Shell"})[root.terminalTransport] || "";color:C.Theme.text;font.weight:Font.DemiBold}
+            C.ActionButton {text:"切换方式";implicitHeight:30;onClicked:root.choosingTerminalMode=true}
+            C.SelectBox {
+                visible:root.terminalTransport==="local";implicitWidth:185;model:["PowerShell","CMD"];currentIndex:terminalMode.currentIndex===2?1:0
+                onActivated:terminalMode.currentIndex=currentIndex+1
+            }
+            C.InputBox {visible:root.terminalTransport==="ssh";Layout.preferredWidth:108;placeholderText:"用户名";text:sshUser.text;onTextEdited:sshUser.text=text}
+            C.InputBox {visible:root.terminalTransport==="ssh";Layout.fillWidth:true;placeholderText:"主机地址";text:sshHost.text;onTextEdited:sshHost.text=text}
+            C.SelectBox {
+                visible:root.terminalTransport==="adb";Layout.fillWidth:true
+                model:adbDevices.model;textRole:"label";currentIndex:adbDevices.currentIndex
+                displayText:currentIndex>=0?currentText:"选择已授权的 ADB 设备"
+                popup.onAboutToShow:if(root.adb && !root.adb.scanning)root.adb.refresh()
+                onActivated:function(index){root.selectAdbSerial(model[index].serial,true)}
+            }
+            C.SelectBox {
+                visible:root.terminalTransport==="serial";Layout.fillWidth:true;model:root.serialBackend.ports || [];textRole:"label"
+                currentIndex:model.findIndex(port=>port.name===root.selectedPort)
+                displayText:currentIndex>=0?currentText:root.selectedPort || "选择串口"
+                popup.onAboutToShow:root.serialBackend.refreshPorts()
+                onActivated:function(index){root.selectedPort=model[index].name}
+            }
+            C.InputBox {
+                visible:root.terminalTransport==="serial";Layout.preferredWidth:100;placeholderText:"波特率";text:terminalBaud.text
+                validator:IntValidator {bottom:1;top:2147483647}
+                onTextEdited:terminalBaud.text=text
+            }
+            C.SelectBox {
+                visible:root.terminalTransport==="adb" || root.terminalTransport==="serial";implicitWidth:111
+                model:root.terminalTransport==="adb"?["Android","Linux"]:["Linux","Android","PowerShell","CMD"]
+                currentIndex:(root.terminalTransport==="adb"?[3,0]:[0,3,1,2]).indexOf(terminalMode.currentIndex)
+                onActivated:{
+                    const kind=root.terminalTransport
+                    terminalMode.currentIndex=(kind==="adb"?[3,0]:[0,3,1,2])[currentIndex]
+                    terminalConnection.currentIndex=root.connectionOptions.findIndex(option=>option.value===kind)
+                }
+            }
+        }
+        Text {visible:root.interactive && root.terminalOffline;Layout.fillWidth:true;elide:Text.ElideRight;color:C.Theme.orange;text:"目标离线 · "+root.terminalTarget+"。重新接入设备或在配置中手动选择。"}
         ScrollView {
-            objectName:"terminalTabsScroll";visible:root.interactive;Layout.fillWidth:true;Layout.preferredHeight:32
+            objectName:"terminalTabsScroll";visible:root.interactive && (root.controller?.terminalSessions || []).length>1;Layout.fillWidth:true;Layout.preferredHeight:32
             contentHeight:availableHeight;clip:true
             Row {
                 spacing:4
@@ -375,8 +633,12 @@ Item {
                     Row {
                         required property var modelData
                         required property int index
-                        C.ActionButton {text:modelData.title+(modelData.active?" ●":"");primary:root.controller.terminalIndex===parent.index;implicitHeight:28;onClicked:root.controller.selectTerminal(parent.index)}
-                        C.ActionButton {text:"×";implicitWidth:28;implicitHeight:28;onClicked:root.controller.closeTerminal(parent.index)}
+                        C.ActionButton {text:modelData.title+(modelData.active?" ●":modelData.closed?" · 只读":"");primary:root.controller.terminalIndex===parent.index;implicitHeight:28;onClicked:{
+                            root.choosingTerminalMode=false
+                            root.controller.selectTerminal(parent.index)
+                            if(root.terminal && root.terminal.active)root.rememberTerminal()
+                            Qt.callLater(root.focusTerminal)
+                        }}
                     }
                 }
             }
@@ -408,23 +670,78 @@ Item {
                 visible: root.interactive; Layout.fillWidth:true; Layout.fillHeight:true
                 ColumnLayout {
                     anchors.fill:parent; anchors.margins:10; spacing:6
-                    RowLayout {
-                        Text { text:root.terminal?root.terminal.status:"Qt 交互终端";elide:Text.ElideRight;Layout.fillWidth:true;color:C.Theme.text;font.pixelSize:11 }
-                        Item {Layout.fillWidth:true}
-                        C.ActionButton {objectName:"clearTerminalButton";text:"清空";implicitHeight:26;enabled:root.terminal!==null;onClicked:root.terminal.clearDisplay()}
-                        C.ActionButton {objectName:"systemOverviewButton";text:"系统概览";implicitHeight:26;enabled:root.terminal && root.terminal.active;onClicked:root.fillSystemOverview()}
-                        C.ActionButton {text:"复制选区";implicitHeight:26;onClicked:terminalView.copy()}
-                        C.ActionButton {text:"粘贴";implicitHeight:26;enabled:root.canInteract;onClicked:terminalView.paste()}
+                    Text {
+                        Layout.fillWidth:true;elide:Text.ElideRight;textFormat:Text.PlainText
+                        text:root.terminalTarget+(root.terminalHasScreen && !root.canInteract?" · 已退出，输出只读":root.externalTerminal?" · 在独立窗口操作":"")
+                        color:C.Theme.text;font.weight:Font.DemiBold
                     }
-                    TerminalView {id:terminalView;objectName:"embeddedTerminalView";Layout.fillWidth:true;Layout.fillHeight:true;enabled:root.canInteract;screen:root.terminal && root.terminal.screen?root.terminal.screen:null}
-                    Text {Layout.fillWidth:true;wrapMode:Text.Wrap;text:"点击终端输入 · Ctrl+Shift+C / V 复制粘贴 · 滚轮查看历史。电脑终端模式在独立窗口操作。";color:C.Theme.subtle;font.pixelSize:10}
+                    RowLayout {
+                        Layout.fillWidth:true;visible:root.terminalSearching
+                        C.InputBox {
+                            id:terminalSearchInput;objectName:"terminalSearchInput";Layout.fillWidth:true;placeholderText:"查找当前保留输出"
+                            onTextChanged:if(root.terminalSearching)terminalView.findText(text)
+                            onAccepted:terminalView.findNext(false)
+                            Keys.onEscapePressed:root.stopTerminalSearch()
+                        }
+                        Text {color:C.Theme.muted;text:terminalView.searchMatchCount ? (terminalView.searchMatchIndex+1)+"/"+terminalView.searchMatchCount : "无匹配"}
+                        C.ActionButton {text:"上一处";implicitHeight:28;enabled:terminalView.searchMatchCount>0;onClicked:terminalView.findNext(true)}
+                        C.ActionButton {text:"下一处";implicitHeight:28;enabled:terminalView.searchMatchCount>0;onClicked:terminalView.findNext(false)}
+                        C.ActionButton {text:"回到最新";implicitHeight:28;onClicked:root.stopTerminalSearch()}
+                    }
+                    TerminalView {
+                        id:terminalView;objectName:"embeddedTerminalView";Layout.fillWidth:true;Layout.fillHeight:true
+                        visible:root.terminalHasScreen;readOnly:!root.canInteract;lightTheme:!C.Theme.dark
+                        screen:root.terminal && root.terminal.screen?root.terminal.screen:null;fontPixelSize:root.consoleFontSize
+                        onSearchRequested:root.startTerminalSearch()
+                        onFontZoomRequested:function(size){root.consoleZoomRequested(size)}
+                        onPasteRejected:function(reason){root.pasteError=reason}
+                        onPastePreviewRequested:function(text){
+                            root.pasteError=""
+                            root.pasteOwner=root.terminal;root.pasteSession=root.terminal.sessionId
+                            root.pasteOriginal=text;pasteEdit.text=text;root.pasteInitial=pasteEdit.text;stripPaste.checked=false;pasteDialog.open()
+                        }
+                    }
+                    Item {
+                        Layout.fillWidth:true;Layout.fillHeight:true;visible:!root.terminalHasScreen
+                        Text {anchors.centerIn:parent;color:C.Theme.muted;text:root.externalTerminal?"请在独立终端窗口操作。":"填好目标后，点“打开终端”。"}
+                    }
+                    Text {
+                        Layout.fillWidth:true;elide:Text.ElideRight;color:C.Theme.muted;font.pixelSize:11;textFormat:Text.PlainText
+                        text:root.pasteError || (root.handoffAttempt ? root.controller.serialHandoffMessage :
+                            root.terminal?.status || "尚未打开终端")
+                    }
                 }
             }
-            C.QuickSendPanel {
-                id: terminalQuick; objectName:"terminalQuick"
-                visible:root.interactive;Layout.fillWidth:true;repository:root.quickCommands;expanded:false
-                scope:["terminal-linux","terminal-powershell","terminal-cmd","terminal-android"][Math.max(0,terminalMode.currentIndex)]
-                onChosen:function(text){root.fillTerminalQuick(selectedEntry,terminalQuick)}
+    }
+    ColumnLayout {
+        anchors.fill:parent;anchors.margins:12;visible:root.terminalPicker;spacing:16
+        RowLayout {
+            Layout.fillWidth:true
+            Text {text:"打开哪种终端？";font.pixelSize:27;font.weight:Font.Bold;color:C.Theme.text}
+            Item {Layout.fillWidth:true}
+            C.ActionButton {visible:root.pickingNewTerminal || root.terminalModeChosen;text:"返回";onClicked:{root.pickingNewTerminal=false;root.choosingTerminalMode=false;Qt.callLater(root.focusTerminal)}}
+        }
+        Text {text:"选好后只显示这种连接需要的参数。";color:C.Theme.muted}
+        GridLayout {
+            Layout.fillWidth:true;columns:2;columnSpacing:12;rowSpacing:12
+            Repeater {
+                model:[{id:"local",title:"本机终端",hint:"在电脑上使用 PowerShell 或 CMD",icon:"▣",color:C.Theme.accent},
+                       {id:"ssh",title:"SSH 终端",hint:"用账户和主机地址登录目标",icon:"◎",color:C.Theme.blue},
+                       {id:"adb",title:"ADB Shell",hint:"进入已授权的 ADB 设备",icon:"◇",color:C.Theme.orange},
+                       {id:"serial",title:"串口 Shell",hint:"通过 UART 与设备 Shell 交互",icon:"›_",color:C.Theme.accent}]
+                C.ActionButton {
+                    required property var modelData
+                    objectName:"terminalChoice-"+modelData.id
+                    Layout.fillWidth:true;Layout.preferredWidth:320;implicitHeight:102
+                    text:modelData.title;helpText:modelData.hint
+                    contentItem:ColumnLayout {
+                        Text {text:modelData.icon+"   "+modelData.title;color:modelData.color;font.pixelSize:19;font.weight:Font.DemiBold}
+                        Text {text:modelData.hint;color:C.Theme.muted}
+                    }
+                    onClicked:root.chooseTerminalMode(modelData.id)
+                }
             }
+        }
+        Item {Layout.fillHeight:true}
     }
 }

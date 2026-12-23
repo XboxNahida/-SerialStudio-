@@ -50,6 +50,88 @@ struct ViewWindow {
 class TerminalViewTests : public QObject {
     Q_OBJECT
 private slots:
+    void searchOnlyReadsItsOwnBufferAndSurvivesScrollingOutput() {
+        TerminalScreen screen;ViewWindow ui(&screen);
+        QTRY_VERIFY(ui.view->hasActiveFocus());
+        screen.feed("starting error\r\n");
+        for(int i=0;i<60;i++)screen.feed("recent work\r\n");
+        screen.feed("another ERROR\r\n");
+        QSignalSpy sent(&screen,&TerminalScreen::output),shortcut(ui.view,&TerminalView::searchRequested);
+        QTest::keyClick(&ui.window,Qt::Key_F,Qt::ControlModifier|Qt::ShiftModifier);
+        QCOMPARE(shortcut.size(),1);QVERIFY(sent.isEmpty());
+        ui.view->findText("error");QCOMPARE(ui.view->searchMatchCount(),2);
+        ui.view->findNext(true);QCOMPARE(ui.view->searchMatchIndex(),0);QVERIFY(screen.scrollOffset()>0);
+        const auto top=screen.viewportTop();
+        screen.feed("error: newly arrived\r\n");
+        QTRY_COMPARE(ui.view->searchMatchCount(),3);
+        QCOMPARE(ui.view->searchMatchIndex(),0);
+        QCOMPARE(screen.viewportTop(),top);
+        QVERIFY(sent.isEmpty());
+        screen.feed("\x1b[?1049h\x1b[Heditor error");
+        QTRY_COMPARE(ui.view->searchMatchCount(),1);
+        ui.view->backToLive();QCOMPARE(screen.scrollOffset(),0);
+        screen.feed("\x1b[?1049l");
+        QTRY_COMPARE(ui.view->searchMatchCount(),3);
+        ui.view->clearSearch();QCOMPARE(ui.view->searchMatchIndex(),-1);QVERIFY(sent.isEmpty());
+    }
+    void readOnlySelectionImePreeditAndFontZoom() {
+        TerminalScreen screen;ViewWindow ui(&screen);
+        QTRY_VERIFY(ui.view->hasActiveFocus());
+        QSignalSpy sent(&screen,&TerminalScreen::output),zoom(ui.view,&TerminalView::fontZoomRequested);
+        const QString composed=QStringLiteral("正在组词"),committed=QStringLiteral("已确认");
+        QInputMethodEvent preedit(composed,{{QInputMethodEvent::Cursor,1,1,QVariant()}});
+        QCoreApplication::sendEvent(&ui.window,&preedit);
+        QCOMPARE(ui.view->preeditText(),composed);QVERIFY(sent.isEmpty());
+        commitIme(ui.window,committed);
+        QCOMPARE(ui.view->preeditText(),QString());
+        QCOMPARE(takeOutput(sent),committed.toUtf8());
+
+        screen.feed("output retained");
+        ui.view->setReadOnly(true);
+        QTest::mouseClick(&ui.window,Qt::LeftButton,Qt::NoModifier,QPoint(7,7));
+        QVERIFY(ui.view->hasActiveFocus());
+        QTest::mousePress(&ui.window,Qt::LeftButton,Qt::NoModifier,QPoint(7,7));
+        const QPoint end(180,7);
+        QMouseEvent move(QEvent::MouseMove,end,ui.window.mapToGlobal(end),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+        QCoreApplication::sendEvent(&ui.window,&move);
+        QTest::mouseRelease(&ui.window,Qt::LeftButton,Qt::NoModifier,end);
+        QGuiApplication::clipboard()->clear();
+        QTest::keyClick(&ui.window,Qt::Key_C,Qt::ControlModifier|Qt::ShiftModifier);
+        QCOMPARE(QGuiApplication::clipboard()->text(),QString("output retained"));
+        typeAscii(ui.window,"would-have-been-input");
+        commitIme(ui.window,committed);ui.view->paste();
+        QVERIFY(sent.isEmpty());
+        QWheelEvent wheel(QPointF(20,20),ui.window.mapToGlobal(QPoint(20,20)),{},QPoint(0,120),Qt::NoButton,Qt::ControlModifier,Qt::NoScrollPhase,false);
+        QCoreApplication::sendEvent(ui.view,&wheel);
+        QCOMPARE(ui.view->fontPixelSize(),15);QCOMPARE(zoom.takeFirst().first().toInt(),15);
+        QVERIFY(sent.isEmpty());
+    }
+    void multilinePasteOnlySendsConfirmedTextToSameScreen() {
+        TerminalScreen first,second;ViewWindow ui(&first);
+        QSignalSpy firstOutput(&first,&TerminalScreen::output),secondOutput(&second,&TerminalScreen::output);
+        QSignalSpy preview(ui.view,&TerminalView::pastePreviewRequested);
+        const QString original="line one\r\nline two\r\n";
+        const auto stage=[&]{QGuiApplication::clipboard()->setText(original);ui.view->paste();};
+        stage();QCOMPARE(preview.size(),1);
+        QCOMPARE(preview.takeFirst().first().toString(),original);
+        QVERIFY(firstOutput.isEmpty());ui.view->cancelPaste();
+        QVERIFY(!ui.view->confirmPaste(original,false));QVERIFY(firstOutput.isEmpty());
+
+        stage();ui.view->setScreen(&second);
+        QVERIFY(!ui.view->confirmPaste(original,false));
+        QVERIFY(firstOutput.isEmpty());QVERIFY(secondOutput.isEmpty());
+        stage();ui.view->setReadOnly(true);
+        QVERIFY(!ui.view->confirmPaste(original,false));QVERIFY(secondOutput.isEmpty());
+
+        ui.view->setReadOnly(false);
+        second.feed("\x1b[?2004h");
+        stage();const QString edited=QStringLiteral("中文 one\r\nedited two\n");
+        QVERIFY(ui.view->confirmPaste(edited,true));
+        QCOMPARE(takeOutput(secondOutput),QByteArray("\x1b[200~")+QStringLiteral("中文 one\r\nedited two").toUtf8()+"\x1b[201~");
+        QVERIFY(!ui.view->confirmPaste(original,false));
+        stage();QVERIFY(ui.view->confirmPaste(original,false));
+        QCOMPARE(takeOutput(secondOutput),QByteArray("\x1b[200~")+original.toUtf8()+"\x1b[201~");
+    }
     void selectionSurvivesWheelAndNewOutput() {
         TerminalScreen screen;ViewWindow ui(&screen);
         for(int i=0;i<65;++i)screen.feed(QByteArray("line-")+QByteArray::number(i)+"\r\n");

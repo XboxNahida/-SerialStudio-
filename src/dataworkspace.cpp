@@ -11,7 +11,8 @@ bool DataWorkspace::fail(const QString &message) {m_error=message;emit changed()
 bool DataWorkspace::configure(const QString &format,const QString &schema)
 {QString error;if(!m_decoder.configure(format,schema,&error))return fail(error);clear();m_enabled=true;emit changed();return true;}
 void DataWorkspace::clear()
-{m_samples.clear();m_fields.clear();m_index=0;m_text.clear();m_error.clear();m_mediaUrl=QUrl();m_mediaKind.clear();emit changed();}
+{m_samples.clear();m_fields.clear();m_index=0;m_text.clear();m_error.clear();m_mediaUrl=QUrl();m_mediaKind.clear();
+ if(!m_sampleLabel.isEmpty()){m_sample.clear();m_sampleLabel.clear();m_sampleTruncated=false;emit sampleChanged();}emit changed();}
 void DataWorkspace::record(const QByteArray &payload,qsizetype limit)
 {
     const auto result=m_decoder.decode(payload,limit);m_error=result.error;
@@ -56,9 +57,47 @@ bool DataWorkspace::finishCapture()
     const bool ok=m_capture->commit();const auto error=m_capture->errorString();m_capture.reset();
     const bool renamed=ok && QFile::rename(m_captureDir->filePath("data.part"),m_capturePath);m_captureDir.reset();emit changed();
     if(!ok || !renamed)return fail(ok?QStringLiteral("目标已存在或无法提交，未覆盖已有文件"):error);
-    m_text=QStringLiteral("已保存 %1 字节：%2。可点击载入文件预览。").arg(m_captured).arg(m_capturePath);emit changed();return true;
+    m_text=QStringLiteral("已保存 %1 字节：%2。可在离线试解中打开。").arg(m_captured).arg(m_capturePath);emit changed();return true;
 }
 void DataWorkspace::cancelCapture() {m_capture.reset();m_captureDir.reset();emit changed();}
+bool DataWorkspace::openSample(const QByteArray &bytes,const QString &name,bool truncated)
+{
+    if(bytes.size()>65536)return fail(QStringLiteral("试解最多读取 64 KiB 样本"));
+    clear();m_enabled=false;m_sample=bytes;m_sampleTruncated=truncated;
+    m_sampleLabel=QStringLiteral("%1 · 已读取 %2 字节%3").arg(name).arg(bytes.size())
+        .arg(truncated?QStringLiteral(" · 仅前缀") : QString());
+    const auto decoded=QString::fromUtf8(bytes);
+    m_text=decoded.left(32768);
+    if(decoded.size()>32768)m_text+=QStringLiteral("\n显示已截断至 32K 字符");
+    emit sampleChanged();emit changed();return true;
+}
+QVariantMap DataWorkspace::samplePacket() const
+{
+    if(m_sampleLabel.isEmpty())return {};
+    return {{"heading",m_sampleLabel},{"hex",QString::fromLatin1(m_sample.toHex(' ')).toUpper()},
+            {"bytes",m_sample},{"offset",0},{"length",m_sample.size()},{"truncated",m_sampleTruncated},{"valid",true}};
+}
+QVariantMap DataWorkspace::previewFields(const QByteArray &bytes,const QString &schema,bool truncated) const
+{
+    if(truncated)return {{"error",QStringLiteral("此样本已截断，不能作为完整报文试解")}};
+    if(bytes.isEmpty() || bytes.size()>65536)return {{"error",QStringLiteral("请选择 1 字节到 64 KiB 的完整样本")}};
+    PayloadDecoder decoder;
+    QString error;
+    if(!decoder.configure("binary",schema,&error))return {{"error",error}};
+    const auto result=decoder.decode(bytes,65536,true);
+    if(!result.error.isEmpty())return {{"error",result.error}};
+    QVariantList fields;
+    for(const auto &range:result.ranges){
+        auto field=range.toMap();field.insert("value",result.values.value(field.value("name").toString()));fields.append(field);
+    }
+    return {{"ok",true},{"fields",fields},{"text",result.text}};
+}
+bool DataWorkspace::trialSample(const QString &schema)
+{
+    const auto trial=previewFields(m_sample,schema,m_sampleTruncated);
+    if(!trial.value("ok").toBool())return fail(trial.value("error").toString());
+    m_error.clear();m_text=trial.value("text").toString();emit changed();return true;
+}
 bool DataWorkspace::openFile(const QUrl &url,const QString &selected)
 {
     if(!url.isLocalFile() || !QFileInfo(url.toLocalFile()).isFile())return fail(QStringLiteral("请选择存在的本地文件"));
@@ -84,9 +123,14 @@ bool DataWorkspace::openFile(const QUrl &url,const QString &selected)
     if(!QStringList{"utf8","json","csv","binary","hex"}.contains(format))return fail(QStringLiteral("未知文件格式"));
     QFile file(path);if(!file.open(QIODevice::ReadOnly))return fail(file.errorString());
     if(file.size()>4194304)return fail(QStringLiteral("文本/数据文件载入上限 4 MiB；大文件请使用文件传输，媒体用相应预览选项"));
-    const auto data=file.readAll();if(file.error()!=QFile::NoError)return fail(file.errorString());
+    const auto data=file.read(4194305);if(file.error()!=QFile::NoError)return fail(file.errorString());
+    if(data.size()>4194304)return fail(QStringLiteral("文件增长超过 4 MiB 载入上限"));
     if(format!="binary") {QString error;if(!m_decoder.configure(format,"[]",&error))return fail(error);}
     clear();m_enabled=false;
+    m_sample=data.left(65536);m_sampleTruncated=data.size()>65536;
+    m_sampleLabel=QStringLiteral("%1 · 样本 %2 字节%3").arg(QFileInfo(path).fileName()).arg(m_sample.size())
+        .arg(m_sampleTruncated?QStringLiteral(" · 仅前缀"):QString());
+    emit sampleChanged();
     if(format=="csv") {
         const auto rows=data.split('\n');if(rows.size()>10000)return fail(QStringLiteral("CSV 载入最多 10000 行"));
         for(auto row:rows) {if(row.trimmed().isEmpty())continue;record(row);if(!m_error.isEmpty())return false;}

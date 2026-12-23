@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
-project(SerialStudio VERSION 1.3.0 LANGUAGES C CXX)
-set(SERIALSTUDIO_VERSION "1.3.0")
+project(SerialStudio VERSION 1.4.0 LANGUAGES C CXX)
+set(SERIALSTUDIO_VERSION "1.4.0")
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/qt/lib/cmake/Qt6SerialPort/Qt6SerialPortConfig.cmake")
@@ -13,8 +13,8 @@ set_source_files_properties(qml/components/Theme.qml PROPERTIES QT_QML_SINGLETON
 qt_add_qml_module(SerialStudio
     URI SerialWorkbench
     VERSION 1.0
-    QML_FILES qml/Main.qml
-        qml/components/Theme.qml qml/components/ActionButton.qml
+    QML_FILES qml/Main.qml qml/pages/HomePage.qml qml/components/ToolsDrawer.qml
+        qml/components/Theme.qml qml/components/ActionButton.qml qml/components/HelpAnchor.qml qml/components/HelpOverlay.qml
         qml/components/SelectBox.qml qml/components/InputBox.qml
         qml/components/CommandInput.qml qml/components/CommandGuide.js
         qml/components/UpdateSettings.qml qml/components/UpdateNotice.qml
@@ -26,11 +26,14 @@ qt_add_qml_module(SerialStudio
         qml/pages/FileBrowser.qml
         qml/pages/TerminalPage.qml qml/pages/ProtocolPage.qml qml/pages/SettingsPage.qml
         qml/pages/NetworkConfig.qml qml/pages/BoardPage.qml
-        qml/pages/DataPanel.qml qml/pages/TransferPage.qml qml/pages/CommandAssistant.qml
+        qml/pages/DataPanel.qml qml/pages/SampleInspector.qml qml/pages/TransferPage.qml qml/pages/CommandAssistant.qml qml/pages/TerminalCommandsPanel.qml
         qml/pages/InternetPage.qml
         qml/pages/DevicesPage.qml
 )
-target_link_libraries(SerialStudio PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::SerialPort Qt6::Multimedia transfercore)
+add_library(workbenchhelp STATIC src/helprouter.cpp src/helprouter.h)
+target_include_directories(workbenchhelp PUBLIC src)
+target_link_libraries(workbenchhelp PUBLIC Qt6::Quick)
+target_link_libraries(SerialStudio PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::SerialPort Qt6::Multimedia transfercore workbenchhelp)
 if(MINGW)
     target_compile_options(SerialStudio PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -175,12 +178,18 @@ target_include_directories(protocol PUBLIC src)
 qt_add_executable(core_tests tests/core_tests.cpp)
 target_link_libraries(core_tests PRIVATE protocol Qt6::Test)
 add_test(NAME core_tests COMMAND core_tests)
-add_library(sessioncore STATIC src/session.cpp src/session.h src/serialworker.cpp src/serialworker.h src/eventmodel.cpp src/eventmodel.h)
+add_library(sessioncore STATIC src/session.cpp src/session.h src/serialworker.cpp src/serialworker.h src/eventmodel.cpp src/eventmodel.h
+    src/serialaccess.cpp src/serialaccess.h src/serialmcp.cpp src/serialmcp.h)
 target_link_libraries(sessioncore PUBLIC protocol datacore Qt6::SerialPort)
 target_link_libraries(SerialStudio PRIVATE sessioncore)
 qt_add_executable(session_tests tests/session_tests.cpp)
 target_link_libraries(session_tests PRIVATE sessioncore Qt6::Test)
 add_test(NAME session_tests COMMAND session_tests)
+qt_add_executable(serialaccess_tests tests/serialaccess_tests.cpp)
+target_link_libraries(serialaccess_tests PRIVATE sessioncore Qt6::Test)
+add_dependencies(serialaccess_tests SerialStudio)
+target_compile_definitions(serialaccess_tests PRIVATE SERIALSTUDIO_TEST_APP="$<TARGET_FILE:SerialStudio>")
+add_test(NAME serialaccess_tests COMMAND serialaccess_tests)
 add_library(networkcore STATIC src/networkworker.cpp src/networkworker.h)
 target_link_libraries(networkcore PUBLIC proxycore)
 target_include_directories(networkcore PUBLIC src)
@@ -201,7 +210,7 @@ qt_add_executable(ui_tests tests/ui_main.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/.qt/rcc/qrc_SerialStudio_raw_qml_0.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/.qt/rcc/qrc_SerialStudio_raw_qml_0_extra_qmldirs.cpp)
 add_dependencies(ui_tests SerialStudio)
-target_link_libraries(ui_tests PRIVATE Qt6::QuickTest Qt6::QuickControls2 terminalview settingscore sessioncore)
+target_link_libraries(ui_tests PRIVATE Qt6::QuickTest Qt6::QuickControls2 terminalview settingscore sessioncore workbenchhelp)
 add_test(NAME ui_tests COMMAND ui_tests -input ${CMAKE_CURRENT_SOURCE_DIR}/tests/qml -o ui-results.txt,txt)
 set_tests_properties(ui_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_QPA_FONTDIR=C:/Windows/Fonts")
 add_test(NAME app_startup_tests COMMAND SerialStudio --smoke-test)

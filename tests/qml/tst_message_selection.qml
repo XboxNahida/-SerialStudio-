@@ -105,6 +105,7 @@ TestCase {
     function test_networkSharesSelectionAndClearResetsMode() {
         open(terminalFactory)
         page.networkMode=true;wait(30)
+        mouseClick(field("networkChoice-0"))
         mouseClick(field("messageSelectionToggle"));mouseClick(field("selectAllMessages"))
         compare(messageFixture.model.selectedCount,3)
         mouseClick(field("copySelectedMessages"));verify(messageFixture.clipboard().indexOf("RX\n一\nTX\n二")===0)

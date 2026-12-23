@@ -9,6 +9,8 @@ TestCase {
     QtObject {
         id: terminal
         property bool active: true
+        property string sessionId: "test-linux-a"
+        property string targetTitle: "测试板 A · SSH"
         property bool inputBusy: false
         property int mode: 0
         property string status: "测试终端"
@@ -46,8 +48,16 @@ TestCase {
         function exportFile(scope,url) {lastScope=scope;exportUrl=url.toString();return true}
     }
     Component { id: factory; App.CommandAssistant {controller:terminal;repository:repo} }
+    Component {
+        id: panelHost
+        Window {
+            width:760;height:500
+            property alias panel: common
+            App.TerminalCommandsPanel {id:common;controller:terminal;repository:repo;targetLabel:terminal.targetTitle}
+        }
+    }
     function init() {
-        terminal.active=true;terminal.inputBusy=false;terminal.mode=0;terminal.lastFill="";terminal.applied=({});terminal.realCatalog=false;terminal.catalogState.replaced=false
+        terminal.active=true;terminal.sessionId="test-linux-a";terminal.targetTitle="测试板 A · SSH";terminal.inputBusy=false;terminal.mode=0;terminal.lastFill="";terminal.applied=({});terminal.realCatalog=false;terminal.catalogState.replaced=false
         repo.saved=[];repo.lastScope="";repo.importUrl="";repo.exportUrl=""
         assistant=factory.createObject(null);verify(assistant!==null);assistant.showFor(0);wait(80)
     }
@@ -140,6 +150,62 @@ TestCase {
         compare(terminal.lastFill,"pwd -P")
         terminal.inputBusy=true;tryCompare(findChild(assistant,"applyCommandButton"),"enabled",false)
         terminal.inputBusy=false;terminal.mode=2;tryCompare(findChild(assistant,"applyCommandButton"),"enabled",false)
+    }
+    function test_preparedDraftRejectsChangedSession() {
+        assistant.select(0)
+        const draft=findChild(assistant,"commandEdit")
+        draft.text="pwd -P"
+        terminal.sessionId="test-linux-b";terminal.targetTitle="测试板 B · SSH"
+        tryCompare(assistant,"canFill",false)
+        verify(!assistant.applySelected())
+        compare(draft.text,"pwd -P")
+        compare(terminal.lastFill,"")
+        assistant.showFor(0)
+        tryCompare(assistant,"canFill",true)
+        verify(draft.text!=="pwd -P")
+    }
+    function test_commonPanelSearchScopeAndReadOnly() {
+        assistant.hide()
+        terminal.realCatalog=true
+        const host=createTemporaryObject(panelHost,null)
+        verify(host!==null)
+        host.show();wait(30)
+        const panel=host.panel
+        panel.open();tryCompare(panel,"opened",true)
+        verify(panel.shown.every(item=>!item.favorite))
+        const search=findChild(panel,"terminalCommonSearch")
+        search.text="剩余空间"
+        tryCompare(panel,"preview","df -h /")
+        panel.setValue(2,"")
+        verify(!panel.complete)
+        panel.setValue(2,"/data");compare(panel.preview,"df -h /data")
+        terminal.sessionId="test-linux-b"
+        tryCompare(panel,"canFill",false)
+        verify(!panel.fill());compare(terminal.lastFill,"")
+        panel.close();tryCompare(panel,"opened",false)
+        panel.open();tryCompare(panel,"opened",true);search.text="剩余空间"
+        tryCompare(panel,"preview","df -h /")
+        verify(panel.fill());compare(terminal.lastFill,"df -h /")
+        tryCompare(panel,"opened",false)
+        terminal.active=false;terminal.sessionId=""
+        panel.open();tryCompare(panel,"opened",true)
+        verify(!panel.canFill)
+        verify(findChild(panel,"terminalCommonPreview").readOnly)
+        grabImage(host.contentItem).save(quickEvidenceDirectory+"/phase3-common-commands.png")
+        panel.close();host.close()
+    }
+    function test_optionContextStopsAtSubcommandAndParameter() {
+        const edit=findChild(assistant,"commandEdit")
+        edit.candidateEntries=[
+            {title:"子命令甲",example:"git status --short",options:[
+                {value:"--short",description:"简洁输出"},{value:"--ignore-submodules",description:"忽略子模块",takesValue:true}]},
+            {title:"子命令乙",example:"git log --oneline",options:[{value:"--oneline",description:"每条记录一行"}]}
+        ]
+        edit.text="git status --";edit.cursorPosition=edit.text.length;edit.refreshCandidates()
+        verify(edit.completionMatches.some(item=>item.insert==="--short"))
+        verify(!edit.completionMatches.some(item=>item.insert==="--oneline"))
+        edit.text="git status --ignore-submodules ";edit.cursorPosition=edit.text.length;edit.refreshCandidates()
+        verify(!edit.completionMatches.some(item=>item.kind==="可选参数"))
     }
     function test_customCrudAndSystemScope() {
         assistant.beginCustom(false)

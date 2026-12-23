@@ -7,6 +7,7 @@
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <utility>
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
@@ -20,9 +21,11 @@ QString sshProgram()
 QVariantList BoardController::terminalSessions() const
 {
     QVariantList result;
-    for(int i=0;i<m_terminals.size();++i)
-        result.append(QVariantMap{{"title",QStringLiteral("终端 %1").arg(i+1)},
-                                  {"active",m_terminals.at(i)->active()}});
+    for(int i=0;i<m_terminals.size();++i){
+        const auto *session=m_terminals.at(i);
+        result.append(QVariantMap{{"title",session->targetTitle().isEmpty()?QStringLiteral("新终端 %1").arg(i+1):session->targetTitle()},
+                                  {"active",session->active()},{"closed",session->canReopen()}});
+    }
     return result;
 }
 void BoardController::setCatalog(CommandCatalog *catalog)
@@ -45,6 +48,15 @@ void BoardController::selectTerminal(int index)
     if(index<0 || index>=m_terminals.size() || index==m_terminalIndex)return;
     m_terminalIndex=index;emit terminalsChanged();
 }
+bool BoardController::selectTerminalSession(const QString &sessionId)
+{
+    if(sessionId.isEmpty())return false;
+    for(int i=0;i<m_terminals.size();++i) {
+        if(m_terminals.at(i)->sessionId()!=sessionId)continue;
+        selectTerminal(i);return true;
+    }
+    return false;
+}
 void BoardController::closeTerminal(int index)
 {
     if(index<0 || index>=m_terminals.size())return;
@@ -54,11 +66,57 @@ void BoardController::closeTerminal(int index)
     if(m_terminals.isEmpty())newTerminal();
     session->close();session->deleteLater();emit terminalsChanged();
 }
+bool BoardController::reopenTerminal()
+{
+    if(m_busy || serialHandoffPending() || !terminal()->canReopen())return false;
+    const auto config=terminal()->lastConfig();
+    const int mode=terminal()->lastMode();
+    newTerminal();
+    return terminal()->open(mode,config);
+}
+bool BoardController::handoffSerial(const QString &port,const QString &sessionId,int mode)
+{
+    if(m_busy || serialHandoffPending() || terminal()->active() || mode<0 || mode>3 ||
+       sessionId.isEmpty() || !m_serial->writable() || m_serial->transport()!=0 || m_serial->sessionId()!=sessionId ||
+       m_serial->portName().compare(port,Qt::CaseInsensitive)!=0){
+        m_handoffMessage=QStringLiteral("串口会话已变更或目标不可用，请核对后重试。");emit handoffChanged();return false;
+    }
+    if(terminal()->canReopen())newTerminal();
+    m_handoffTarget=terminal();m_handoffMode=mode;m_handoffConfig=m_serial->serialConfig();
+    m_handoffConfig.insert("transport","serial");m_handoffConfig.insert("presentation","qt");
+    m_handoffMessage=QStringLiteral("正在释放串口工作台的端口…");emit handoffChanged();
+    m_handoffTimer.start(3500);
+    m_serial->closePort();
+    return true;
+}
+void BoardController::completeHandoff()
+{
+    if(!serialHandoffPending() || m_serial->connected() || m_serial->busy())return;
+    m_handoffTimer.stop();
+    const auto destination=m_handoffTarget;
+    const auto config=std::exchange(m_handoffConfig,{});
+    const auto mode=std::exchange(m_handoffMode,-1);
+    m_handoffTarget.clear();
+    if(destination!=terminal() || destination->active()){
+        m_handoffMessage=QStringLiteral("串口已释放；目标终端已切换，未打开串口 Shell。");
+    }else if(destination->open(mode,config)){
+        m_handoffMessage=QStringLiteral("已用原通信参数打开串口 Shell；原收发记录仍保留。");
+    }else{
+        m_handoffMessage=destination->status();
+    }
+    emit handoffChanged();
+}
 BoardController::BoardController(Session *serial, Session *network, QObject *parent)
     : QObject(parent), m_serial(serial), m_network(network)
 {
     Q_INIT_RESOURCE(board_scripts);
     newTerminal();
+    m_handoffTimer.setSingleShot(true);
+    connect(&m_handoffTimer,&QTimer::timeout,this,[this]{
+        m_handoffConfig.clear();m_handoffMode=-1;m_handoffTarget.clear();
+        m_handoffMessage=QStringLiteral("等待释放串口超时；未打开串口 Shell。");emit handoffChanged();
+    });
+    connect(m_serial,&Session::stateChanged,this,&BoardController::completeHandoff);
     for (auto session : {serial, network}) {
         connect(session, &Session::frameReceived, this, [this, session](const QByteArray &b) { frame(session, b); });
         connect(session, &Session::stateChanged, this, [this, session] {

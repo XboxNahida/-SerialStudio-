@@ -1,7 +1,30 @@
 #include "eventmodel.h"
 
+static QString sourceLabel(const EventEntry &entry)
+{
+    if(entry.sender.isEmpty())return {};
+    return QStringLiteral("来源：")+entry.sender+(entry.datagram ?
+        (entry.fromTarget?QStringLiteral(" · 发送目标"):QStringLiteral(" · 其他来源")):QString());
+}
+
 EventModel::EventModel(int capacity, QObject *parent) : QAbstractListModel(parent), m_capacity(qMax(1, capacity)) {}
 int EventModel::rowCount(const QModelIndex &parent) const { return parent.isValid() ? 0 : int(m_entries.size()); }
+QVariantMap EventModel::packet(const QString &id) const
+{
+    const auto index=m_ids.indexOf(id);
+    if(index<0)return {};
+    const auto &entry=m_entries.at(index);
+    if(entry.bytes.isEmpty())return {};
+    const auto payload=entry.bytes.mid(entry.payloadOffset,entry.payloadLength);
+    return {{"id",id},{"heading",entry.title},{"hex",QString::fromLatin1(entry.bytes.toHex(' ')).toUpper()},
+            {"bytes",payload},{"offset",entry.payloadOffset},{"length",payload.size()},{"truncated",entry.truncated},
+            {"valid",entry.valid},{"demo",entry.kind=="DEMO"},{"source",sourceLabel(entry)}};
+}
+QVariantMap EventModel::selectedPacket() const
+{
+    if(m_selected.size()!=1)return {};
+    return packet(*m_selected.cbegin());
+}
 QVariant EventModel::data(const QModelIndex &index, int role) const
 {
     if (!index.isValid() || index.row() < 0 || index.row() >= m_entries.size()) return {};
@@ -12,15 +35,22 @@ QVariant EventModel::data(const QModelIndex &index, int role) const
     case TitleRole: return e.title;
     case DetailRole: return e.detail;
     case HexRole: return QString::fromLatin1(e.bytes.toHex(' ')).toUpper();
-    case TextRole: return QString::fromUtf8(e.bytes).replace(QChar::Null, QChar(0x2400));
+    case TextRole: {
+        auto text=e.decodedText.isNull() ? QString::fromUtf8(e.bytes) : e.decodedText;
+        return text.replace(QChar::Null,QChar(0x2400));
+    }
     case ValidRole: return e.valid;
     case EventIdRole: return m_ids[index.row()];
     case EventSelectedRole: return m_selected.contains(m_ids[index.row()]);
+    case SenderRole: return e.sender;
+    case FromTargetRole: return e.fromTarget;
+    case DatagramRole: return e.datagram;
     default: return {};
     }
 }
 QHash<int, QByteArray> EventModel::roleNames() const
-{ return {{StampRole,"stamp"},{KindRole,"kind"},{TitleRole,"heading"},{DetailRole,"detail"},{HexRole,"hexData"},{TextRole,"textData"},{ValidRole,"valid"},{EventIdRole,"eventId"},{EventSelectedRole,"eventSelected"}}; }
+{ return {{StampRole,"stamp"},{KindRole,"kind"},{TitleRole,"heading"},{DetailRole,"detail"},{HexRole,"hexData"},{TextRole,"textData"},{ValidRole,"valid"},{EventIdRole,"eventId"},{EventSelectedRole,"eventSelected"},
+          {SenderRole,"senderEndpoint"},{FromTargetRole,"fromConfiguredTarget"},{DatagramRole,"networkDatagram"}}; }
 void EventModel::append(QList<EventEntry> entries)
 {
     if (entries.isEmpty()) return;
@@ -82,10 +112,12 @@ QString EventModel::selectedText(bool hex, bool detailed, bool protocol) const
             QString title = entry.title;
             if (entry.kind == "DEMO") title += QStringLiteral(" · 离线演示");
             lines.append(detailed ? entry.stamp + " " + title : title);
+            if(!entry.sender.isEmpty())lines.append(sourceLabel(entry));
             if (!entry.detail.isEmpty()) lines.append(entry.detail);
             if (detailed && !entry.bytes.isEmpty()) lines.append(data(index(row), HexRole).toString());
         } else {
             lines.append(detailed ? entry.stamp + " " + entry.kind : entry.kind);
+            if(!entry.sender.isEmpty())lines.append(sourceLabel(entry));
             if (detailed || (entry.kind != "RX" && entry.kind != "TX") || !entry.valid) {
                 const auto title = entry.title + (entry.detail.isEmpty() ? QString() : QStringLiteral(" · ") + entry.detail);
                 if (!title.isEmpty()) lines.append(title);
@@ -106,7 +138,8 @@ QVariantList EventModel::continuousEntries(bool hex) const
     QVariantList result;
     for(int row=0;row<rowCount();++row){
         QStringList lines;
-        const auto &entry=m_entries[row];lines.append(entry.kind);
+        const auto &entry=m_entries[row];lines.append(entry.origin=="codex" && entry.kind=="TX"?QStringLiteral("TX · Codex · 已排队"):entry.kind);
+        if(!entry.sender.isEmpty())lines.append(sourceLabel(entry));
         if((entry.kind!="RX" && entry.kind!="TX") || !entry.valid)
             lines.append(entry.title+(entry.detail.isEmpty()?QString():QStringLiteral(" · ")+entry.detail));
         if(!entry.bytes.isEmpty())lines.append(data(index(row),hex?HexRole:TextRole).toString());

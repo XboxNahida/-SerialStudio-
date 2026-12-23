@@ -13,6 +13,11 @@ Rectangle {
     property bool restoringSecrets: false
     property string localError: ""
     property bool settingBody: false
+    property alias selectedTab: tabs.currentIndex
+    property int requestedTab: -1
+    readonly property bool configReady: !settings || form.ready
+    signal taskUsed(string task,string target,var selection)
+    function showTab(tab) {requestedTab=tab;tabs.currentIndex=tab}
     color: C.Theme.panel
     QtObject {id:httpDraft;property string text:""}
     QtObject {id:mqttDraft;property string text:""}
@@ -54,8 +59,12 @@ Rectangle {
             if(at<1) {localError="请求头每行应为 名称: 值";return}
             headers.push({name:line.slice(0,at).trim(),value:line.slice(at+1).trim()})
         }
-        if(web)web.request({method:httpMethod.currentText,url:httpUrl.text,headers:headers,
-            body:httpDraft.text,contentType:httpContentType.text,timeout:Number(httpTimeout.text)})
+        if(web && web.request({method:httpMethod.currentText,url:httpUrl.text,headers:headers,
+            body:httpDraft.text,contentType:httpContentType.text,timeout:Number(httpTimeout.text)})) {
+            // URL 可能含认证信息、查询令牌或私有路径，继续使用受保护的原 URL 设置。
+            const origin=/^https?:\/\/([^/?#]+)(?:[/?#]|$)/i.exec(httpUrl.text)
+            taskUsed("http",httpMethod.currentText+(origin && !origin[1].includes("@") ? " · "+origin[1] : " · HTTP 请求"),{})
+        }
     }
     C.PersistentForm {
         id: form;settings:root.settings;scope:"internet"
@@ -73,7 +82,10 @@ Rectangle {
             {key:"mqtt/filter",object:mqttFilter,property:"text"},{key:"mqtt/topic",object:mqttTopic,property:"text"},
             {key:"mqtt/body",object:mqttDraft,property:"text"},{key:"mqtt/qos",object:mqttQos,property:"currentIndex"},
             {key:"mqtt/retain",object:mqttRetain,property:"checked"},{key:"mqtt/hex",object:mqttHex,property:"checked"}]
-        onRestored: {root.setBody("http",httpDraft.text);root.setBody("mqtt",mqttDraft.text);root.restoreSecrets()}
+        onRestored: {
+            if(root.requestedTab>=0)tabs.currentIndex=root.requestedTab
+            root.setBody("http",httpDraft.text);root.setBody("mqtt",mqttDraft.text);root.restoreSecrets()
+        }
     }
     ColumnLayout {
         anchors.fill:parent;anchors.margins:12;spacing:8
@@ -105,10 +117,10 @@ Rectangle {
                         Layout.fillWidth:true
                         C.SelectBox {id:httpMethod;objectName:"httpMethod";model:["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"];Layout.preferredWidth:105}
                         C.InputBox {id:httpUrl;objectName:"httpUrl";Layout.fillWidth:true;text:"http://127.0.0.1:8765/";placeholderText:"完整 HTTP(S) URL";onTextChanged:if(form.ready && !form.restoring)root.storeSecret("internet/http/url",text)}
-                        C.ActionButton {id:httpSend;objectName:"httpSend";text:root.web && root.web.busy?"取消":"发送";primary:!(root.web && root.web.busy);enabled:!!root.web;onClicked:root.web.busy?root.web.cancel():root.sendHttp()}
+                        C.ActionButton {id:httpSend;objectName:"httpSend";text:root.web && root.web.busy?"取消":"发送";primary:!(root.web && root.web.busy);enabled:!!root.web;helpText:root.web && root.web.busy?"取消当前请求的等待；服务器可能已经处理。":"用当前方法向指定 URL 发送请求。";onClicked:root.web.busy?root.web.cancel():root.sendHttp()}
                     }
                     Text {objectName:"httpStatus";Layout.fillWidth:true;wrapMode:Text.Wrap;color:root.web && root.web.error?C.Theme.red:C.Theme.muted;font.pixelSize:12;text:root.web?(root.web.error || root.web.status):"HTTP 核心尚未接入"}
-                    C.ActionButton {id:httpAdvancedToggle;objectName:"httpAdvancedToggle";checkable:true;text:(checked?"▾ ":"▸ ")+"高级 · 请求头、类型与超时"}
+                    C.ActionButton {id:httpAdvancedToggle;objectName:"httpAdvancedToggle";checkable:true;text:(checked?"▾ ":"▸ ")+"高级 · 请求头、类型与超时";helpText:"在这里设置认证请求头、正文类型和超时。"}
                     ColumnLayout {
                         id:httpAdvanced;visible:httpAdvancedToggle.checked;Layout.fillWidth:true;spacing:6
                         RowLayout {
@@ -143,11 +155,12 @@ Rectangle {
                         C.ActionButton {objectName:"mqttConnect";text:root.mqtt && (root.mqtt.connected || root.mqtt.busy)?"断开 / 取消":"连接";primary:!(root.mqtt && root.mqtt.connected);enabled:!!root.mqtt;onClicked:{
                             root.localError=""
                             if(root.mqtt.connected || root.mqtt.busy)root.mqtt.disconnectBroker()
-                            else root.mqtt.connectBroker({host:mqttHost.text,port:Number(mqttPort.text),clientId:mqttClientId.text,user:mqttUser.text,password:mqttPassword.text,tls:mqttTls.checked,caFile:mqttCaFile.text,keepAlive:Number(mqttKeepAlive.text),cleanSession:cleanSession.checked})
+                            else if(root.mqtt.connectBroker({host:mqttHost.text,port:Number(mqttPort.text),clientId:mqttClientId.text,user:mqttUser.text,password:mqttPassword.text,tls:mqttTls.checked,caFile:mqttCaFile.text,keepAlive:Number(mqttKeepAlive.text),cleanSession:cleanSession.checked}))
+                                root.taskUsed("mqtt",mqttHost.text+":"+mqttPort.text,{})
                         }}
                     }
                     Text {Layout.fillWidth:true;wrapMode:Text.Wrap;color:root.mqtt && !root.mqtt.connected?C.Theme.orange:C.Theme.muted;font.pixelSize:12;text:root.mqtt?root.mqtt.status:"MQTT 核心尚未接入"}
-                    C.ActionButton {id:mqttAdvancedToggle;objectName:"mqttAdvancedToggle";checkable:true;text:(checked?"▾ ":"▸ ")+"高级 · TLS、认证与会话"}
+                    C.ActionButton {id:mqttAdvancedToggle;objectName:"mqttAdvancedToggle";checkable:true;text:(checked?"▾ ":"▸ ")+"高级 · 认证、TLS、"+mqttQos.currentText;helpText:"设置账户、证书、会话和消息送达等级。"}
                     ColumnLayout {
                         id:mqttAdvanced;visible:mqttAdvancedToggle.checked;Layout.fillWidth:true;spacing:6
                         RowLayout {
@@ -166,20 +179,26 @@ Rectangle {
                             CheckBox {id:rememberPassword;objectName:"mqttRememberPassword";text:"记住密码";palette.windowText:C.Theme.text;onCheckedChanged:if(form.ready && !form.restoring)root.storeSecret("internet/mqtt/password",checked?mqttPassword.text:"")}
                         }
                         C.InputBox {id:mqttCaFile;Layout.fillWidth:true;placeholderText:"可选 PEM CA 文件绝对路径；保持证书与主机名验证"}
+                        RowLayout {
+                            C.SelectBox {id:mqttQos;objectName:"mqttQos";Layout.preferredWidth:95;model:["QoS 0","QoS 1"];helpText:"QoS 0 不等待确认；QoS 1 至少传送一次，可能收到重复消息。"}
+                            CheckBox {
+                                id:mqttRetain;text:"保留消息";palette.windowText:C.Theme.text
+                                Accessible.description:"发布时让服务器保存这条消息，供后续新订阅者收到。"
+                                C.HelpAnchor {target:mqttRetain;description:mqttRetain.Accessible.description}
+                            }
+                        }
                     }
                     RowLayout {
                         Layout.fillWidth:true
                         C.InputBox {id:mqttFilter;objectName:"mqttFilter";Layout.fillWidth:true;text:"sensor/#";placeholderText:"订阅过滤器，支持 + 和 #"}
-                        C.ActionButton {objectName:"mqttSubscribe";text:"订阅";enabled:!!root.mqtt && root.mqtt.connected;onClicked:root.mqtt.subscribe(mqttFilter.text,mqttQos.currentIndex)}
-                        C.ActionButton {objectName:"mqttUnsubscribe";text:"退订";enabled:!!root.mqtt && root.mqtt.connected;onClicked:root.mqtt.unsubscribe(mqttFilter.text)}
+                        C.ActionButton {objectName:"mqttSubscribe";text:"订阅";enabled:!!root.mqtt && root.mqtt.connected;helpText:"接收匹配此过滤器的消息。";disabledHelp:"请先连接 MQTT 服务。";onClicked:root.mqtt.subscribe(mqttFilter.text,mqttQos.currentIndex)}
+                        C.ActionButton {objectName:"mqttUnsubscribe";text:"退订";enabled:!!root.mqtt && root.mqtt.connected;helpText:"停止接收匹配此订阅过滤器的消息。";disabledHelp:"请先连接 MQTT 服务。";onClicked:root.mqtt.unsubscribe(mqttFilter.text)}
                     }
                     Text {visible:root.detailed;Layout.fillWidth:true;wrapMode:Text.Wrap;color:C.Theme.muted;font.pixelSize:11;text:"已确认订阅："+(root.mqtt?root.mqtt.subscriptions.join("，"):"")}
                     RowLayout {
                         Layout.fillWidth:true
                         C.InputBox {id:mqttTopic;objectName:"mqttTopic";Layout.fillWidth:true;text:"sensor/test";placeholderText:"发布主题"}
-                        C.SelectBox {id:mqttQos;objectName:"mqttQos";Layout.preferredWidth:95;model:["QoS 0","QoS 1"]}
-                        CheckBox {id:mqttRetain;text:"retain";palette.windowText:C.Theme.text}
-                        C.ActionButton {objectName:"mqttPublish";text:"发布";primary:true;enabled:!!root.mqtt && root.mqtt.connected;onClicked:root.mqtt.publish(mqttTopic.text,mqttDraft.text,mqttQos.currentIndex,mqttRetain.checked)}
+                        C.ActionButton {objectName:"mqttPublish";text:"发布";primary:true;enabled:!!root.mqtt && root.mqtt.connected;helpText:"把当前正文发送到指定主题。";disabledHelp:"请先连接 MQTT 服务。";onClicked:root.mqtt.publish(mqttTopic.text,mqttDraft.text,mqttQos.currentIndex,mqttRetain.checked)}
                     }
                     ScrollView {Layout.fillWidth:true;Layout.preferredHeight:65;clip:true;TextArea {id:mqttBody;objectName:"mqttBody";placeholderText:"UTF-8 正文；快捷填入保留换行，编辑后按文本发送";color:C.Theme.text;wrapMode:TextEdit.WrapAnywhere;selectByMouse:true;onTextChanged:if(!root.settingBody)mqttDraft.text=text;background:Rectangle {color:C.Theme.consoleBg;radius:6;border.color:C.Theme.line}}}
                     C.QuickSendPanel {id:mqttQuick;objectName:"mqttQuick";Layout.fillWidth:true;repository:root.quickCommands;scope:"mqtt";expanded:false;detailed:root.detailed;onChosen:function(text){root.fillQuick(mqttQuick,text,"mqtt")}}

@@ -52,6 +52,44 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(&board,"closeTerminal",Q_ARG(int,0)));
         QCOMPARE(board.property("terminalSessions").toList().size(),1);QVERIFY(!board.terminal()->active());
     }
+#ifdef Q_OS_WIN
+    void navigationFindsOnlyTheOriginalLiveTerminal()
+    {
+        Session serial(nullptr,false),network(nullptr,false);BoardController board(&serial,&network);
+        auto *first=board.terminal();
+        const QVariantMap config{{"transport","local"},{"presentation","qt"}};
+        QVERIFY(first->open(2,config));const auto id=first->sessionId();QVERIFY(!id.isEmpty());
+        board.newTerminal();auto *second=board.terminal();QVERIFY(second->open(2,config));
+        QVERIFY(!board.selectTerminalSession(QString()));QCOMPARE(board.terminal(),second);
+        QVERIFY(board.selectTerminalSession(id));QCOMPARE(board.terminal(),first);
+        QTRY_VERIFY(!first->screen()->lineText(0).isEmpty());
+        QVERIFY(first->fill("echo first session marker"));
+        QVERIFY(first->sendKey("enter"));
+        const auto hasMarker=[](TerminalController *item){
+            for(int row=0;row<item->screen()->rows();++row)
+                if(item->screen()->lineText(row).trimmed()=="first session marker")return true;
+            return false;
+        };
+        QTRY_VERIFY(hasMarker(first));
+        first->close();QVERIFY(!board.selectTerminalSession(id));
+        QVERIFY(first->canReopen());
+        QCOMPARE(first->targetTitle(),QStringLiteral("本机 · Windows CMD"));
+        QVERIFY(hasMarker(first));
+        QVERIFY(board.reopenTerminal());auto *reopened=board.terminal();
+        QVERIFY(reopened!=first);QVERIFY(reopened->sessionId()!=id);QVERIFY(!board.selectTerminalSession(id));
+        QVERIFY(hasMarker(first));
+        QVERIFY(!hasMarker(reopened));
+        QVERIFY(second->active());
+    }
+#endif
+    void serialHandoffRejectsAbsentSession()
+    {
+        Session serial(nullptr,false),network(nullptr,false);BoardController board(&serial,&network);
+        QVERIFY(!board.handoffSerial("COM7","stale",0));
+        QVERIFY(!board.serialHandoffPending());
+        QVERIFY(!board.terminal()->active());
+        QVERIFY(!serial.connected());
+    }
     void routedBridge_data()
     { QTest::addColumn<int>("mode"); QTest::newRow("JSON行") << 1; QTest::newRow("自定义帧") << 3; }
     void routedBridge()

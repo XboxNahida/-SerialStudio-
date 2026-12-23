@@ -10,9 +10,13 @@
 #include <QElapsedTimer>
 #include <QUuid>
 #include <QCryptographicHash>
+#include <QStringDecoder>
 #include <algorithm>
 
 namespace {
+constexpr qsizetype previewLimit=64*1024;
+const QByteArray previewHeader("SSPV1\0",6);
+const QByteArray previewFooter("\0PVEND",6);
 QString childPath(const QString &parent,const QString &name) {return parent+(parent.endsWith('/')?"":"/")+name;}
 bool localFileName(const QString &name) {
     if(name.isEmpty() || name=="." || name==".." || name.endsWith(' ') || name.endsWith('.'))return false;
@@ -37,7 +41,8 @@ QString sftpQuote(QString path) {
     path.replace('\\',"\\\\");path.replace('"',"\\\"");return '"'+path+'"';
 }
 struct ProcessResult {QByteArray output;QString error;};
-ProcessResult run(const QString &program,const QStringList &args,const QByteArray &input,std::atomic_bool &cancelled,int timeout=20000) {
+ProcessResult run(const QString &program,const QStringList &args,const QByteArray &input,std::atomic_bool &cancelled,int timeout=20000,
+                  qsizetype outputLimit=16*1024*1024) {
     QProcess process;ProcessResult result;QElapsedTimer timer;timer.start();
     if(cancelled.load()){result.error=QStringLiteral("已取消");return result;}
     process.start(program,args);
@@ -45,15 +50,16 @@ ProcessResult run(const QString &program,const QStringList &args,const QByteArra
     process.write(input);process.closeWriteChannel();QByteArray errors;
     while(process.state()!=QProcess::NotRunning) {
         process.waitForFinished(75);result.output+=process.readAllStandardOutput();errors+=process.readAllStandardError();errors=errors.right(65536);
-        if(cancelled.load() || timer.elapsed()>timeout || result.output.size()>16*1024*1024) {
+        if(cancelled.load() || timer.elapsed()>timeout || result.output.size()>outputLimit) {
             process.kill();process.waitForFinished(2000);
             result.error=cancelled.load()?QStringLiteral("已取消；传输中已完成的写入无法撤回，请检查目标或临时文件"):
-                         result.output.size()>16*1024*1024?QStringLiteral("目录输出超过16MiB，请选择更小的目录"):QStringLiteral("访问超时，请检查设备、权限或网络");
+                         result.output.size()>outputLimit?QStringLiteral("设备输出超过本次操作的读取上限"):QStringLiteral("访问超时，请检查设备、权限或网络");
             return result;
         }
     }
     result.output+=process.readAllStandardOutput();errors+=process.readAllStandardError();
-    if(process.exitCode()!=0 || process.exitStatus()!=QProcess::NormalExit)
+    if(result.output.size()>outputLimit)result.error=QStringLiteral("设备输出超过本次操作的读取上限");
+    else if(process.exitCode()!=0 || process.exitStatus()!=QProcess::NormalExit)
         result.error=QStringLiteral("设备访问失败：")+QString::fromUtf8(errors.right(8192))+QString::fromUtf8(result.output.right(4096));
     return result;
 }
@@ -62,7 +68,7 @@ ProcessResult runSftp(const QVariantMap &options,const QByteArray &batch,std::at
     if(!FileTransfer::sftpCommands(2,"C:/unused","C:/unused.part",config,&args,&unused,&error))return {{},error};
     return run(sftpPath(),args,batch,cancelled,timeout);
 }
-QVariantList readDirectory(const QString &kind,const QString &path,const QVariantMap &options,std::atomic_bool &cancelled,QString *error) {
+QVariantList readDirectory(const QString &kind,const QString &path,const QVariantMap &options,std::atomic_bool &cancelled,QString *error,QVariant *parentId=nullptr) {
     QVariantList rows;error->clear();
     if(cancelled.load()){*error=QStringLiteral("已取消目录读取");return {};}
     if(kind=="local") {
@@ -73,7 +79,7 @@ QVariantList readDirectory(const QString &kind,const QString &path,const QVarian
                 auto item=entry(info.fileName(),info.absoluteFilePath(),info.isDir(),info.size());item["link"]=info.isSymLink();rows.append(item);
             }}
     } else if(kind=="mtp") {
-        const auto listed=path.isEmpty()?PortableFiles::roots():PortableFiles::list(path);rows=listed.entries;*error=listed.error;
+        const auto listed=path.isEmpty()?PortableFiles::roots():PortableFiles::list(path,parentId);rows=listed.entries;*error=listed.error;
     } else if(kind=="adb") {
         const auto script="cd "+RemoteFiles::shellQuote(path)+" || exit 1; [ -r . ] || { printf '%s\\n' 'directory is not readable' >&2; exit 1; }; printf 'SSFM1\\0'; for f in .[!.]* ..?* *; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; if [ -L \"$f\" ]; then t=l; elif [ -d \"$f\" ]; then t=d; elif [ -f \"$f\" ]; then t=f; else continue; fi; s=$(stat -c %s -- \"$f\" 2>/dev/null) || s=0; printf '%s\\0%s\\0%s\\0' \"$t\" \"$f\" \"$s\"; done";
         const auto response=run(options.value("adb").toString(),{"-s",options.value("serial").toString(),"exec-out","sh -c "+RemoteFiles::shellQuote(script)}, {},cancelled);
@@ -82,7 +88,60 @@ QVariantList readDirectory(const QString &kind,const QString &path,const QVarian
         const auto response=runSftp(options,RemoteFiles::sftpListBatch(path),cancelled);*error=response.error;
         if(error->isEmpty())rows=RemoteFiles::parseSftpListing(response.output,path,error);
     } else *error=QStringLiteral("未知文件接口");
+    if(parentId && kind!="mtp" && error->isEmpty())*parentId=RemoteFiles::directoryParent(kind,path);
     sortEntries(rows);return error->isEmpty()?rows:QVariantList();
+}
+
+QVariantMap readPreview(const QString &kind,const QVariantMap &item,const QVariantMap &options,std::atomic_bool &cancelled,QString *error)
+{
+    const auto path=item.value("id").toString();
+    QByteArray bytes;
+    qint64 size=-1;
+    if(cancelled.load()){*error=QStringLiteral("已取消预览；未修改文件");return {};}
+    if(kind=="local"){
+        const QFileInfo info(path);
+        QFile file(path);
+        if(!info.isFile() || info.isSymLink() || !file.open(QIODevice::ReadOnly)){
+            *error=QStringLiteral("无法打开普通文件，文件可能已移走或权限已变更");return {};
+        }
+        size=file.size();
+        bytes=file.read(previewLimit+1);
+        if(file.error()!=QFile::NoError){*error=file.errorString();return {};}
+    }else if(kind=="adb"){
+        if(!RemoteFiles::validRemotePath(path)){*error=QStringLiteral("文件路径无效");return {};}
+        const auto quoted=RemoteFiles::shellQuote(path);
+        // exec-out 对应的设备端工具必须先限量；首尾标记用于确认完整返回，包括空文件。
+        const auto script="[ -f "+quoted+" ] && [ ! -L "+quoted+" ] || exit 1; printf 'SSPV1\\0'; head -c "+
+            QString::number(previewLimit+1)+" < "+quoted+" || exit 1; printf '\\0PVEND'";
+        const auto response=run(options.value("adb").toString(),{"-s",options.value("serial").toString(),"exec-out",
+            "sh -c "+RemoteFiles::shellQuote(script)},{},cancelled,12000,previewLimit+1+previewHeader.size()+previewFooter.size());
+        if(!response.error.isEmpty() || response.output.size()<previewHeader.size()+previewFooter.size() ||
+            !response.output.startsWith(previewHeader) || !response.output.endsWith(previewFooter)){
+            *error=QStringLiteral("设备未返回完整的限量预览；请核对连接、读取权限和设备 head -c 支持。可改用下载。");
+            return {};
+        }
+        bytes=response.output.sliced(previewHeader.size(),response.output.size()-previewHeader.size()-previewFooter.size());
+    }else{
+        *error=QStringLiteral("此来源暂不支持限量读取，请使用下载");return {};
+    }
+    if(cancelled.load()){*error=QStringLiteral("已取消预览；未修改文件");return {};}
+    const bool truncated=bytes.size()>previewLimit;
+    if(truncated){
+        bytes.truncate(previewLimit);
+        // 仅去除被上限截断的最后半个 UTF-8 字符，完整样本中非法编码仍会报错。
+        qsizetype start=bytes.size()-1;
+        while(start>0 && bytes.size()-start<4 && (quint8(bytes[start])&0xc0)==0x80)--start;
+        const quint8 lead=quint8(bytes[start]);
+        const int length=lead>=0xc2 && lead<=0xdf?2:lead>=0xe0 && lead<=0xef?3:lead>=0xf0 && lead<=0xf4?4:1;
+        if(length>bytes.size()-start)bytes.truncate(start);
+    }else size=bytes.size();
+    QStringDecoder decoder(QStringDecoder::Utf8,QStringConverter::Flag::Stateless);
+    const QString text=decoder(bytes);
+    bool binary=decoder.hasError();
+    for(const QChar ch:text)if(ch.category()==QChar::Other_Control && ch!='\n' && ch!='\r' && ch!='\t'){binary=true;break;}
+    if(binary){*error=QStringLiteral("选中文件不是可预览的 UTF-8 文本，请使用下载");return {};}
+    return {{"name",item.value("name")},{"path",path},{"text",text},{"bytes",bytes},{"size",size},
+            {"length",bytes.size()},{"truncated",truncated}};
 }
 QString eraseEntry(const QString &kind,const QVariantMap &item,const QVariantMap &options,std::atomic_bool &cancelled,int depth=0,int *remaining=nullptr) {
     const auto path=item.value("id").toString();const bool directory=item.value("directory").toBool() && !item.value("link").toBool();
@@ -173,6 +232,27 @@ bool RemoteFiles::validRemotePath(const QString &path) {
     for(const auto c:path)if(c.unicode()<32 || c.unicode()==127)return false;
     return true;
 }
+QVariant RemoteFiles::directoryParent(const QString &kind,const QString &path)
+{
+    if(path.isEmpty())return {};
+    if(kind=="local"){
+        QString current=QDir::fromNativeSeparators(path);
+        if(current.startsWith("//")){
+            auto parts=current.mid(2).split('/',Qt::SkipEmptyParts);
+            if(parts.size()<=2)return {};
+            parts.removeLast();
+            return "//"+parts.join('/');
+        }
+        QDir dir(current);
+        return !dir.isRoot() && dir.cdUp()?QVariant(dir.absolutePath()):QVariant();
+    }
+    if(kind!="adb" && kind!="sftp")return {};
+    const QString current=QDir::cleanPath(path);
+    static const QRegularExpression driveRoot(QStringLiteral("^/[A-Za-z]:$"));
+    if(!current.startsWith('/') || current=="/" || (kind=="sftp" && driveRoot.match(current).hasMatch()))return {};
+    const auto parent=current.lastIndexOf('/');
+    return parent==0?QStringLiteral("/"):current.first(parent);
+}
 QVariantList RemoteFiles::parseAdbListing(const QByteArray &data,const QString &path,QString *error) {
     error->clear();QVariantList rows;
     if(QString::fromUtf8(data).toUtf8()!=data){*error=QStringLiteral("ADB目录含非UTF-8名称，无法安全表示，已拒绝操作");return {};}
@@ -221,7 +301,13 @@ RemoteFiles::RemoteFiles(QObject *parent):QObject(parent),m_worker(new RemoteFil
         m_status=m_success?result.value("message",QStringLiteral("目录已读取")).toString():result.value("error").toString();
         if(result.value("action")=="list") {
             m_entries=result.value("entries").toList();m_listed=m_success;
-            if(m_success){m_path=result.value("path").toString();m_kind=result.value("kind").toString();m_options=result.value("options").toMap();}
+            if(m_success){
+                m_path=result.value("path").toString();m_kind=result.value("kind").toString();m_options=result.value("options").toMap();
+                m_parentPath=result.value("parentPath");
+            }
+        }
+        if(result.value("action")=="preview"){
+            m_preview=m_success?result.value("preview").toMap():QVariantMap{};
         }
         if(result.contains("refreshed")){m_entries=result.value("entries").toList();m_listed=result.value("refreshed").toBool();}
         if(result.value("cutCommitted").toBool())m_clipboard.clear();
@@ -267,11 +353,11 @@ bool RemoteFiles::removeEntry(const QString &id,bool confirmed){
     return fail(QStringLiteral("只能删除当前目录中已列出的项目"));
 }
 void RemoteFiles::clearClipboard(){m_clipboard.clear();emit changed();}
-void RemoteFiles::reset(){if(m_busy)return;m_entries.clear();m_listed=false;m_path.clear();m_kind.clear();m_options.clear();m_success=true;m_status=QStringLiteral("目标已改变，点击打开目录。");emit changed();}
+void RemoteFiles::reset(){if(m_busy)return;m_entries.clear();m_listed=false;m_path.clear();m_kind.clear();m_options.clear();m_parentPath.clear();m_preview.clear();m_success=true;m_status=QStringLiteral("目标已改变，点击打开目录。");emit changed();}
 bool RemoteFiles::startJob(QVariantMap job){if(m_busy)return false;m_worker->cancelled.store(false);m_busy=true;m_success=true;m_progress=0;emit changed();emit requested(job);return true;}
 bool RemoteFiles::browse(const QString &kind,const QString &path,const QVariantMap &options) {
     if(m_busy)return false;
-    m_entries.clear();m_listed=false;m_path.clear();m_kind.clear();m_options.clear();
+    m_entries.clear();m_listed=false;m_path.clear();m_kind.clear();m_options.clear();m_parentPath.clear();m_preview.clear();
     QVariantMap actual=options;
     if(kind=="adb") {
         const auto serial=options.value("serial").toString();
@@ -304,6 +390,41 @@ bool RemoteFiles::download(const QString &entryId,const QString &directory) {
     }}
     return fail(QStringLiteral("请选择当前目录中的普通文件；目录和符号链接不执行递归下载"));
 }
+bool RemoteFiles::readPreview(const QString &entryId)
+{
+    if(m_busy)return false;
+    m_preview.clear();
+    if(!m_listed || m_path.isEmpty())return fail(QStringLiteral("请先打开目录再选择普通文件"));
+    if(m_kind!="local" && m_kind!="adb")return fail(QStringLiteral("此来源暂不支持限量读取，请使用下载"));
+    if(m_kind=="adb" && m_adb.enabled() && (!m_adb.ready() || m_adb.selectedSerial()!=m_options.value("serial").toString()))
+        return fail(QStringLiteral("ADB 目标已改变，请重新打开目录"));
+    for(const auto &value:m_entries){
+        const auto item=value.toMap();
+        if(item.value("id")==entryId && !item.value("directory").toBool() && !item.value("link").toBool()){
+            m_status=QStringLiteral("正在限量读取文件…");
+            return startJob({{"action","preview"},{"kind",m_kind},{"entry",item},{"options",m_options}});
+        }
+    }
+    return fail(QStringLiteral("只能预览当前目录中的普通文件"));
+}
+bool RemoteFiles::savePreview(const QUrl &url)
+{
+    if(m_busy || m_preview.isEmpty() || !url.isLocalFile())return false;
+    QFile output(url.toLocalFile());
+    if(!output.open(QIODevice::WriteOnly|QIODevice::NewOnly))
+        return fail(QStringLiteral("无法另存内容（不会覆盖已有文件）：")+output.errorString());
+    const auto bytes=m_preview.value("bytes").toByteArray();
+    const bool written=output.write(bytes)==bytes.size() && output.flush();
+    output.close();
+    if(!written)return fail(QStringLiteral("另存未完成，目标可能含部分内容：")+output.errorString());
+    m_success=true;m_status=QStringLiteral("已另存 %1 字节；仅包含预览已读取的范围。").arg(bytes.size());
+    emit changed();return true;
+}
+void RemoteFiles::clearPreview()
+{
+    if(m_busy || m_preview.isEmpty())return;
+    m_preview.clear();emit changed();
+}
 bool RemoteFiles::startTransfer(bool upload,const QString &local,const QString &remote,bool overwrite) {
     if(m_kind=="local")return m_transfer.start(0,QUrl::fromLocalFile(upload?local:remote),QUrl::fromLocalFile(upload?m_path:QFileInfo(local).absolutePath()),{});
     if(m_kind=="sftp") {
@@ -314,15 +435,20 @@ bool RemoteFiles::startTransfer(bool upload,const QString &local,const QString &
     m_status=QStringLiteral("正在传输；取消或断线可能留下部分文件，请检查目标…");
     return startJob({{"action",upload?"upload":"download"},{"kind",m_kind},{"local",local},{"remote",remote},{"options",m_options}});
 }
-void RemoteFiles::cancel(){if(!m_busy)return;m_worker->cancelled.store(true);m_transfer.cancel();m_status=QStringLiteral("正在请求取消；已写入的内容无法撤回");emit changed();}
+void RemoteFiles::cancel(){if(!m_busy)return;m_worker->cancelled.store(true);m_transfer.cancel();m_status=QStringLiteral("正在请求取消");emit changed();}
 
 void RemoteFileWorker::execute(const QVariantMap &job) {
     QVariantMap result=job;QString error;QVariantList rows;
     const auto kind=job.value("kind").toString(),action=job.value("action").toString(),path=job.value("path").toString();
     const auto options=job.value("options").toMap();
     if(action=="list") {
-        rows=readDirectory(kind,path,options,cancelled,&error);result["entries"]=rows;
-        result["message"]=QStringLiteral("已读取 %1 项；双击目录进入，选择文件后下载。").arg(rows.size());
+        QVariant parentId;
+        rows=readDirectory(kind,path,options,cancelled,&error,&parentId);result["entries"]=rows;
+        if(parentId.isValid())result["parentPath"]=parentId;
+        result["message"]=QStringLiteral("已读取 %1 项。").arg(rows.size());
+    } else if(action=="preview"){
+        result["preview"]=readPreview(kind,job.value("entry").toMap(),options,cancelled,&error);
+        result["message"]=QStringLiteral("已读取预览；源文件未修改。");
     } else if(action=="delete") {
         error=eraseEntry(kind,job.value("entry").toMap(),options,cancelled);
         result["message"]=QStringLiteral("项目已永久删除。");
@@ -394,11 +520,11 @@ void RemoteFileWorker::execute(const QVariantMap &job) {
             if(!error.isEmpty())error+=QStringLiteral("\n请检查目标及本次临时文件：")+temporary;
         }
     } else error=QStringLiteral("不支持的文件操作");
-    if(cancelled.load() && error.isEmpty())error=QStringLiteral("已请求取消，请检查已完成或部分写入的目标");
+    if(cancelled.load() && error.isEmpty())error=action=="preview"?QStringLiteral("已取消预览；未修改文件"):QStringLiteral("已请求取消，请检查已完成或部分写入的目标");
     if(action=="delete" || action=="paste") {
         QString refreshError;const auto current=readDirectory(kind,path,options,cancelled,&refreshError);
         result["entries"]=current;result["refreshed"]=refreshError.isEmpty();
         if(!refreshError.isEmpty())error+=QStringLiteral("\n目录刷新失败：")+refreshError;
-    } else if(action!="list")result["message"]=QStringLiteral("传输完成；未另做远端SHA256比对，点击刷新查看目录。");
+    } else if(action!="list" && action!="preview")result["message"]=QStringLiteral("传输完成；未另做远端SHA256比对，点击刷新查看目录。");
     result["error"]=error;emit completed(result);
 }

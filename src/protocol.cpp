@@ -1,6 +1,7 @@
 #include "protocol.h"
 #include <QJsonDocument>
 #include <QJsonParseError>
+#include <QRegularExpression>
 
 bool decodeHex(const QString &text, QByteArray *result, QString *error)
 {
@@ -20,6 +21,72 @@ bool decodeHex(const QString &text, QByteArray *result, QString *error)
     }
     *result = QByteArray::fromHex(digits);
     return true;
+}
+
+bool decodeByteArray(const QString &text, QByteArray *result, QString *error)
+{
+    if(!result || !error)return false;
+    result->clear();error->clear();
+    if(text.size()>131072){*error=QStringLiteral("数组文字最多 128K 字符");return false;}
+    qsizetype pos=0;
+    const auto fail=[&](const QString &message){*error=QStringLiteral("第 %1 个字符：%2").arg(pos+1).arg(message);return false;};
+    const auto skip=[&] {
+        for(;;){
+            while(pos<text.size() && text[pos].isSpace())++pos;
+            const auto rest=QStringView(text).sliced(pos);
+            if(rest.startsWith(u"//")){const auto end=text.indexOf(u'\n',pos+2);pos=end<0?text.size():end;}
+            else if(rest.startsWith(u"/*")){const auto end=text.indexOf(u"*/",pos+2);if(end<0)return fail(QStringLiteral("注释没有结束"));pos=end+2;}
+            else return true;
+        }
+    };
+    if(!skip())return false;
+    // 只接受字节数组声明或花括号初始化列表，不执行 C 表达式。
+    static const QRegularExpression declaration(QStringLiteral(R"((?:static\s+)?(?:const\s+)?(?:uint8_t|unsigned\s+char)\s+[A-Za-z_]\w*\s*\[\s*(\d*)\s*\]\s*=\s*)"));
+    const auto decl=declaration.match(text,pos,QRegularExpression::NormalMatch,QRegularExpression::AnchorAtOffsetMatchOption);
+    if(decl.hasMatch())pos=decl.capturedEnd();
+    if(pos==text.size() || text[pos]!=u'{')return fail(QStringLiteral("需要 {…} 字节列表或无符号字节数组声明"));
+    ++pos;
+    QByteArray parsed;
+    static const QRegularExpression literal(QStringLiteral("(?:0[xX][0-9A-Fa-f]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)[uU]?"));
+    for(;;){
+        if(!skip())return false;
+        if(pos<text.size() && text[pos]==u'}'){++pos;break;}
+        const auto token=literal.match(text,pos,QRegularExpression::NormalMatch,QRegularExpression::AnchorAtOffsetMatchOption);
+        if(!token.hasMatch())return fail(QStringLiteral("只接受 0～255 的整数字面量"));
+        auto number=token.capturedView();if(number.endsWith(u'u',Qt::CaseInsensitive))number.chop(1);
+        bool ok=false;
+        const bool binary=number.startsWith(u"0b",Qt::CaseInsensitive);
+        const uint value=binary?number.sliced(2).toUInt(&ok,2):number.toUInt(&ok,0);
+        if(!ok || value>255)return fail(QStringLiteral("字节超出 0～255"));
+        if(parsed.size()>=65536)return fail(QStringLiteral("数组最多 65536 字节"));
+        parsed.append(char(value));pos=token.capturedEnd();
+        if(!skip())return false;
+        if(pos<text.size() && text[pos]==u','){++pos;continue;}
+        if(pos<text.size() && text[pos]==u'}'){++pos;break;}
+        return fail(QStringLiteral("字节后需要逗号或右花括号"));
+    }
+    if(!skip())return false;
+    if(pos<text.size() && text[pos]==u';'){++pos;if(!skip())return false;}
+    if(pos!=text.size())return fail(QStringLiteral("数组后有多余内容"));
+    if(parsed.isEmpty())return fail(QStringLiteral("数组中没有字节"));
+    if(decl.hasMatch() && !decl.capturedView(1).isEmpty() && decl.capturedView(1).toULongLong()!=qulonglong(parsed.size()))
+        return fail(QStringLiteral("声明长度与显式字节数不同；请列出全部字节"));
+    *result=parsed;return true;
+}
+
+bool encodeSerialPayload(const QString &text, bool hex, int ending, QByteArray *result, QString *error)
+{
+    if(!result || !error)return false;
+    result->clear();error->clear();
+    if(text.size()>131072){*error=QStringLiteral("单次发送内容最多 128K 字符");return false;}
+    if(ending<0 || ending>3){*error=QStringLiteral("未知结束符");return false;}
+    QByteArray bytes;
+    if(hex){if(!decodeHex(text,&bytes,error))return false;}
+    else bytes=text.toUtf8();
+    static const QByteArray endings[]={QByteArray(),"\n","\r\n","\r"};
+    bytes+=endings[ending];
+    if(bytes.isEmpty() || bytes.size()>65536){*error=QStringLiteral("发送内容不能为空，且每次最多 65536 字节");return false;}
+    *result=bytes;return true;
 }
 
 quint16 crc16(const QByteArray &bytes)

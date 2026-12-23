@@ -348,25 +348,35 @@ QString remove(const QString &sourceId, std::atomic_bool *cancelled)
     return QStringLiteral("便携设备文件接口仅支持Windows");
 #endif
 }
+namespace {
+#ifdef Q_OS_WIN
+HRESULT computerFolder(ComPtr<IShellItem> &item)
+{
+    TaskMemory computer;
+    const HRESULT result = SHGetKnownFolderIDList(FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, nullptr,
+                                           reinterpret_cast<PIDLIST_ABSOLUTE *>(&computer.ptr));
+    return SUCCEEDED(result)
+        ? SHCreateItemFromIDList(static_cast<PCIDLIST_ABSOLUTE>(computer.ptr), IID_PPV_ARGS(item.put()))
+        : result;
+}
+#endif
+}
 Result roots()
 {
 #ifdef Q_OS_WIN
     Apartment apartment;
     if (FAILED(apartment.result)) return {{}, apartmentError(apartment.result)};
-    TaskMemory computer;
-    HRESULT result = SHGetKnownFolderIDList(FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, nullptr,
-                                           reinterpret_cast<PIDLIST_ABSOLUTE *>(&computer.ptr));
     ComPtr<IShellItem> item;
-    if (SUCCEEDED(result))
-        result = SHCreateItemFromIDList(static_cast<PCIDLIST_ABSOLUTE>(computer.ptr), IID_PPV_ARGS(item.put()));
+    const HRESULT result = computerFolder(item);
     if (FAILED(result)) return {{}, failure(QStringLiteral("无法读取此电脑的便携设备"), result)};
     return enumerate(item.get(), true);
 #else
     return {{}, QStringLiteral("便携设备文件接口仅支持 Windows")};
 #endif
 }
-Result list(const QString &id)
+Result list(const QString &id, QVariant *parentId)
 {
+    if (parentId) parentId->clear();
 #ifdef Q_OS_WIN
     if (!validId(id)) return {{}, QStringLiteral("Shell 目录标识必须是绝对路径，且不能含换行或空字符")};
     Apartment apartment;
@@ -379,6 +389,25 @@ Result list(const QString &id)
     if (FAILED(result)) return {{}, failure(QStringLiteral("无法读取 Shell 目录属性"), result)};
     if (!(attributes & SFGAO_FOLDER) || (attributes & SFGAO_STREAM))
         return {{}, QStringLiteral("选中的 Shell 项目不是目录")};
+    if (parentId) {
+        ComPtr<IShellItem> parent, computer;
+        int comparison = 0;
+        if (SUCCEEDED(item->GetParent(parent.put()))) {
+            if (SUCCEEDED(computerFolder(computer))
+                && SUCCEEDED(parent->Compare(computer.get(), SICHINT_CANONICAL, &comparison)) && !comparison) {
+                *parentId = QString();
+            } else {
+                // 拒绝跨入桌面等无存储能力的 Shell 虚拟根。
+                SFGAOF parentAttrs = 0;
+                if (SUCCEEDED(parent->GetAttributes(SFGAO_FOLDER | SFGAO_STORAGE | SFGAO_STORAGEANCESTOR | SFGAO_FILESYSTEM, &parentAttrs))
+                    && (parentAttrs & SFGAO_FOLDER)
+                    && (parentAttrs & (SFGAO_STORAGE | SFGAO_STORAGEANCESTOR | SFGAO_FILESYSTEM))) {
+                    const auto parentPath = idOf(parent.get());
+                    if (!parentPath.isEmpty() && parentPath != id) *parentId = parentPath;
+                }
+            }
+        }
+    }
     return enumerate(item.get(), false);
 #else
     Q_UNUSED(id)

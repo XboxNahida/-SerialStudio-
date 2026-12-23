@@ -18,6 +18,11 @@ class TerminalScreen : public QObject {
     Q_PROPERTY(int historySize READ historySize NOTIFY changed)
     Q_PROPERTY(int scrollOffset READ scrollOffset NOTIFY changed)
 public:
+    struct Match {
+        qint64 row;
+        int firstColumn;
+        int lastColumn;
+    };
     explicit TerminalScreen(QObject *parent=nullptr);
     ~TerminalScreen() override;
     int columns() const {return m_columns;}
@@ -29,6 +34,13 @@ public:
     int historySize() const {return int(m_history.size());}
     int scrollOffset() const {return m_offset;}
     qint64 viewportTop() const {return m_firstLine+historySize()-m_offset;}
+    qint64 visibleBufferStart() const {return m_alternate?liveTop():m_firstLine;}
+    qint64 liveTop() const {return m_firstLine+historySize();}
+    QList<Match> findMatches(const QString &query, qint64 firstRow) const;
+    void revealLine(qint64 row);
+    void setLightTheme(bool light);
+    QColor background() const {return m_background;}
+    QColor foreground() const {return m_foreground;}
     QString absoluteSelection(qint64 startRow,int startColumn,qint64 endRow,int endColumn) const;
     QVariantList cells() const;
     QString lineText(int row) const;
@@ -54,6 +66,9 @@ private:
     static int popLine(int,VTermScreenCell*,void*);
     VTerm *m_terminal=nullptr;
     VTermScreen *m_screen=nullptr;
+    QByteArray *m_batchedOutput=nullptr;
+    QColor m_background,m_foreground;
+    bool m_lightTheme=false;
     int m_columns=100,m_rows=30,m_offset=0;
     bool m_visible=true,m_alternate=false;
     VTermPos m_cursor{};

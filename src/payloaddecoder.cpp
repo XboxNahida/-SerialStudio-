@@ -49,7 +49,7 @@ bool PayloadDecoder::configure(const QString &format, const QString &schema, QSt
     }
     m_format=format; m_fields=fields; return true;
 }
-DataResult PayloadDecoder::decode(const QByteArray &payload,qsizetype limit) const
+DataResult PayloadDecoder::decode(const QByteArray &payload,qsizetype limit,bool includeRanges) const
 {
     DataResult result;
     if (payload.size()>limit) { result.error=QStringLiteral("数据超过本次解释容量"); return result; }
@@ -85,8 +85,14 @@ DataResult PayloadDecoder::decode(const QByteArray &payload,qsizetype limit) con
             const auto f=item.toObject(); const auto name=f.value("name").toString(), type=f.value("type").toString();
             const int offset=f.value("offset").toInt(), size=width(type) ? width(type):f.value("length").toInt();
             if (offset>payload.size() || size>payload.size()-offset) {result.error=QStringLiteral("字段 %1 越过载荷边界").arg(name);result.values.clear();return result;}
+            QVariantMap range;
+            if(includeRanges)range={{"name",name},{"offset",offset},{"length",size},{"type",type},
+                                    {"endian",f.value("endian").toString("le")}};
             const auto data=payload.mid(offset,size);
-            if (type=="utf8" || type=="hex") {result.values[name]=type=="utf8" ? QString::fromUtf8(data):QString::fromLatin1(data.toHex(' '));continue;}
+            if (type=="utf8" || type=="hex") {
+                if(includeRanges)result.ranges.append(range);
+                result.values[name]=type=="utf8" ? QString::fromUtf8(data):QString::fromLatin1(data.toHex(' '));continue;
+            }
             quint64 bits=0;
             for(int i=0;i<size;++i) {const auto index=f.value("endian").toString("le")=="be" ? i:size-1-i;bits=(bits<<8)|quint8(data[index]);}
             double number=0;
@@ -94,7 +100,12 @@ DataResult PayloadDecoder::decode(const QByteArray &payload,qsizetype limit) con
             else if(type=="f64") std::memcpy(&number,&bits,sizeof(number));
             else if(type.startsWith('i') && (bits & (quint64(1)<<(size*8-1)))) number=double(bits)-std::ldexp(1.0,size*8);
             else number=double(bits);
-            number=number*f.value("scale").toDouble(1)+f.value("bias").toDouble(0);
+            const auto scale=f.value("scale").toDouble(1), bias=f.value("bias").toDouble(0);
+            if(includeRanges){
+                range.insert("raw",number);range.insert("scale",scale);range.insert("bias",bias);
+                result.ranges.append(range);
+            }
+            number=number*scale+bias;
             if(!std::isfinite(number)) {result.error=QStringLiteral("字段 %1 为非有限数值").arg(name);result.values.clear();return result;}
             result.values[name]=number;
         }

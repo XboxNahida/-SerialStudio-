@@ -16,10 +16,10 @@ public slots:
     void write(const QByteArray &bytes);
     void acknowledgeReceive();
 signals:
-    void opened(const QString &description, bool writable);
+    void opened(const QString &description, bool writable, quint16 localPort);
     void availability(bool writable, const QString &description);
     void closed();
-    void received(const QByteArray &bytes, bool fromTarget);
+    void received(const QByteArray &bytes, bool fromTarget, const QString &senderEndpoint);
     void transmitted(qint64 count);
     void fault(const QString &message);
 private:

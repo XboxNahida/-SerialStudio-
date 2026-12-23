@@ -11,6 +11,8 @@ struct ParsedFrame {
 };
 
 bool decodeHex(const QString &text, QByteArray *result, QString *error);
+bool decodeByteArray(const QString &text, QByteArray *result, QString *error);
+bool encodeSerialPayload(const QString &text, bool hex, int ending, QByteArray *result, QString *error);
 quint16 crc16(const QByteArray &bytes);
 
 class ProtocolParser {

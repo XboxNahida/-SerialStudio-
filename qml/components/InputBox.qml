@@ -3,6 +3,10 @@ import QtQuick.Controls.Basic
 
 TextField {
     id: control
+    property string helpText: ""
+    property string disabledHelp: ""
+    Accessible.description: !enabled && disabledHelp ? disabledHelp:helpText
+    HelpAnchor {target:control;description:control.helpText;unavailable:control.disabledHelp}
     implicitHeight: 38
     leftPadding: 12
     rightPadding: 12

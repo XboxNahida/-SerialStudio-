@@ -45,10 +45,16 @@ void SerialWorker::drain()
 }
 void SerialWorker::acknowledgeReceive() { if (m_inflight > 0) --m_inflight; drain(); }
 void SerialWorker::write(const QByteArray &bytes)
+{ enqueueWrite(bytes); }
+void SerialWorker::writeCodex(const QByteArray &bytes,const QString &sessionId,const QString &requestId)
+{ emit codexWriteResult(sessionId,requestId,enqueueWrite(bytes),bytes.size()); }
+qint64 SerialWorker::enqueueWrite(const QByteArray &bytes)
 {
-    if (!m_port || !m_port->isOpen()) { emit fault(QStringLiteral("串口尚未连接")); return; }
-    if (m_port->bytesToWrite() > 262144) { emit fault(QStringLiteral("发送队列繁忙，请降低发送频率")); return; }
-    if (m_port->write(bytes) != bytes.size()) emit fault(QStringLiteral("数据未能完整加入发送队列"));
+    if (!m_port || !m_port->isOpen()) { emit fault(QStringLiteral("串口尚未连接")); return -1; }
+    if (m_port->bytesToWrite() > 262144) { emit fault(QStringLiteral("发送队列繁忙，请降低发送频率")); return -1; }
+    const auto accepted=m_port->write(bytes);
+    if (accepted != bytes.size()) emit fault(QStringLiteral("数据未能完整加入发送队列"));
+    return accepted;
 }
 void SerialWorker::setLines(bool dtr, bool rts)
 {

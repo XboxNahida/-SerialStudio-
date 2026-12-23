@@ -61,8 +61,8 @@ TestCase {
         compare(appUpdate.updateAvailable,true);appUpdate.changed();wait(350);compare(dialog.visible,false)
         appUpdate.latestVersion="1.4.0";appUpdate.changed();tryCompare(dialog,"visible",true);appUpdate.latestVersion="1.3.0"
     }
-    function test_设置检查置顶且两种按钮独立() {
-        const page=createTemporaryObject(settingsComponent,testCase);verify(page);wait(50)
+    function test_更新分组保留两个独立操作() {
+        const page=createTemporaryObject(settingsComponent,testCase);verify(page);page.showUpdates();wait(50)
         const panel=findChild(page,"updateSettingsPanel");verify(panel);compare(panel.y,0)
         const appButton=findChild(page,"checkUpdates"),libButton=findChild(page,"checkCatalogUpdates")
         verify(appButton);verify(libButton);verify(appButton.visible);verify(libButton.visible)

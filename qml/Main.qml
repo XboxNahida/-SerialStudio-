@@ -8,10 +8,12 @@ import "pages" as Pages
 ApplicationWindow {
     id: root
     required property var backend
+    property var serialAccess: null
     property var networkBackend: backend
     property var board: null
     property var transfer: null
     property var files: null
+    property var offlineSample: null
     property var updater: null
     property var catalog: null
     property var catalogUpdater: null
@@ -24,6 +26,77 @@ ApplicationWindow {
     property var systemProxy: null
     property var toolManager: null
     property int toolsReturnPage: -1
+    property int startupPage: -1
+    property bool restoreOnStartup: false
+    property int consoleFontSize: 14
+    property var recentTask: null
+    property string recentSession: ""
+    readonly property var taskPages: ({serial:0, terminal:4, files:5, network:3, http:7, mqtt:7, sample:9, peripherals:4, transfer:5})
+    readonly property var taskTitles: ({serial:"串口调试", terminal:"打开终端", files:"浏览文件", network:"TCP / UDP 收发",
+        http:"HTTP 请求", mqtt:"MQTT 消息", sample:"本地样本", peripherals:"板载外设", transfer:"单文件传输"})
+    readonly property string pageTitle: pageIndex===4 ? (boardPage.interactive?"终端":"板载外设") :
+        pageIndex===7 ? (internetPage.selectedTab===1?"MQTT 消息":"HTTP 请求") :
+        (["串口调试","协议解析","设置","网络调试","终端","文件","","","首页","本地样本"][pageIndex] || "首页")
+    readonly property string recentCaption: recentTask ? taskTitles[recentTask.task]+"  /  "+recentTask.target : ""
+    readonly property string recentTime: recentTask ? Qt.formatDateTime(new Date(recentTask.time), "yyyy-MM-dd HH:mm") : ""
+    function openSettings() {
+        if(pageIndex!==2)toolsReturnPage=pageIndex
+        pageIndex=2
+        settingsPage.showNavigation()
+    }
+    function returnFromSettings() {
+        pageIndex=toolsReturnPage>=0 ? toolsReturnPage : 8
+        toolsReturnPage=-1
+    }
+    function setStartupPreference(value) {
+        if(!settings || settings.setValue("navigation/restoreOnStartup",value))restoreOnStartup=value
+    }
+    function validRecent(value) {
+        if(!(value && value.version===1 && Object.prototype.hasOwnProperty.call(taskPages,value.task) &&
+            typeof value.target==="string" && value.target.length>0 && value.target.length<=512 &&
+            Number.isFinite(value.time) && value.time>0 && value.time<=8640000000000000 &&
+            value.selection && typeof value.selection==="object"))return false
+        const selected=value.selection
+        if(value.task==="serial")return typeof selected.port==="string" && selected.port.length>0 &&
+            typeof selected.baud==="string" && /^[0-9]{1,10}$/.test(selected.baud) && Number(selected.baud)>0 && Number(selected.baud)<=2147483647
+        if(value.task==="terminal")return Number.isInteger(selected.system) && selected.system>=0 && selected.system<=3 &&
+            ["local","ssh","adb","serial"].indexOf(selected.transport)>=0
+        if(value.task==="network")return Number.isInteger(selected.mode) && selected.mode>=0 && selected.mode<=2 &&
+            typeof selected.host==="string" && typeof selected.port==="string"
+        if(value.task==="files")return Number.isInteger(selected.transport) && selected.transport>=0 && selected.transport<=4
+        return true
+    }
+    function rememberTask(task, target, sessionId, selection) {
+        const entry={version:1, task:task, target:String(target).trim().slice(0,512), time:Date.now(), selection:selection || {}}
+        if(!validRecent(entry))return
+        recentTask=entry
+        recentSession=sessionId || ""
+        if(settings)settings.setValue("navigation/recentTask",entry)
+    }
+    function resumeTask() {
+        if(!validRecent(recentTask)){pageIndex=8;return}
+        openTask(recentTask.task,recentTask)
+    }
+    function openTask(task, record) {
+        if(task==="recent"){resumeTask();return}
+        if(!Object.prototype.hasOwnProperty.call(taskPages,task))return
+        if(task==="terminal")boardPage.showTerminal()
+        if(task==="peripherals")boardPage.showPeripherals()
+        if(task==="files" || task==="transfer")transferPage.showTask(task==="transfer")
+        if(task==="http" || task==="mqtt")internetPage.showTab(task==="mqtt"?1:0)
+        pageIndex=taskPages[task]
+        if(record) {
+            if(task==="serial")serialPage.restoreTask(record.selection)
+            if(task==="network")networkPage.restoreTask(record.selection)
+            if(task==="terminal")boardPage.restoreTerminalTask(record.selection,recentSession)
+            if(task==="peripherals")boardPage.restorePeripheralsTask(record.selection)
+            if(task==="files")transferPage.restoreTask(record.selection)
+        }
+        if(task==="sample" && !record) {
+            sampleReturnPage=8
+            Qt.callLater(function(){if(root.pageIndex===9)samplePage.chooseFile()})
+        }
+    }
     function showToolSettings(componentId) {
         if(pageIndex!==2)toolsReturnPage=pageIndex
         pageIndex=2
@@ -32,9 +105,28 @@ ApplicationWindow {
     property bool detailed: false
     property string appVersion: ""
     property int parserSource: 0
+    property int parserReturnPage: 0
+    property bool parserLinked: false
+    property int sampleReturnPage: 8
+    function openParser(source) {
+        parserReturnPage=pageIndex
+        parserSource=source
+        parserLinked=true
+        pageIndex=1
+        const model=(source===1?networkBackend:backend).terminal
+        protocolPage.enter(model && typeof model.selectedPacket==="function"?model.selectedPacket():({}))
+    }
     readonly property var activeBackend: pageIndex === 3 || (pageIndex === 1 && parserSource === 1) ? networkBackend : backend
-    property int pageIndex: 0
-    onPageIndexChanged: if(pageIndex===6)pageIndex=0
+    property int pageIndex: 8
+    onPageIndexChanged: {
+        if(workbenchHelp)workbenchHelp.dismiss()
+        if(pageIndex===6 || pageIndex<0 || pageIndex>9)pageIndex=8
+    }
+    readonly property alias workbenchHelp: hints.router
+    C.HelpOverlay {
+        id:hints;host:root;parent:Overlay.overlay;popupLayer:Overlay.overlay
+        blocked:root.pageIndex===0 && !!serialPage.portNotice
+    }
     property bool lightMode: false
     C.PersistentForm {
         settings:root.settings;scope:"window"
@@ -68,9 +160,29 @@ ApplicationWindow {
     function formatBytes(value) {
         return value >= 1000000 ? (value/1000000).toFixed(2) + " M" : value >= 1000 ? (value/1000).toFixed(1) + " K" : String(value)
     }
-    Component.onCompleted: C.Theme.dark = lightMode ? false : backend.preferences.dark !== false
+    Component.onCompleted: {
+        C.Theme.dark=lightMode ? false : backend.preferences.dark !== false
+        if(settings) {
+            restoreOnStartup=settings.value("navigation/restoreOnStartup",false)===true
+            const size=Number(settings.value("window/consoleFontSize",14))
+            if(Number.isInteger(size) && size>=12 && size<=24)consoleFontSize=size
+            const saved=settings.value("navigation/recentTask",null)
+            if(validRecent(saved))recentTask=saved
+        }
+        if(startupPage>=0)pageIndex=startupPage
+        else if(restoreOnStartup && recentTask)startupResume.start()
+    }
+    Timer {
+        id:startupResume;interval:16;repeat:true
+        onTriggered: {
+            if(root.pageIndex!==8){stop();return}
+            if(!serialPage.configReady || !networkPage.configReady || !boardPage.configReady ||
+                    !transferPage.configReady || !internetPage.configReady)return
+            stop();root.resumeTask()
+        }
+    }
     onLightModeChanged: C.Theme.dark = !lightMode
-    C.UpdateNotice {updater:root.updater;catalogUpdater:root.catalogUpdater;onOpenUpdates:{root.pageIndex=2;settingsPage.showUpdates()}}
+    C.UpdateNotice {updater:root.updater;catalogUpdater:root.catalogUpdater;onOpenUpdates:{root.openSettings();settingsPage.showUpdates()}}
     FileDialog {
         id: saveDialog; title: "保存当前终端记录"; fileMode: FileDialog.SaveFile
         nameFilters: ["JSON 行日志 (*.jsonl)", "所有文件 (*)"]
@@ -85,113 +197,44 @@ ApplicationWindow {
         target: root.networkBackend === root.backend ? null : root.networkBackend
         function onNotify(message) { toastLabel.text = message; toastTimer.restart() }
     }
-    Drawer {
-        id:navigation;objectName:"navigationDrawer"
-        width:224;height:root.height;edge:Qt.LeftEdge
-        background:Rectangle {color:C.Theme.sidebar;border.color:C.Theme.line}
-        Rectangle {
-            anchors.fill:parent;color:C.Theme.sidebar
-            Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: C.Theme.line }
-            ColumnLayout {
-                anchors.fill: parent; anchors.margins: 14; spacing: 8
-                RowLayout {
-                    Layout.topMargin: 13; spacing: 11
-                    Rectangle {
-                        width: 37; height: 37; radius: 11; color: C.Theme.accent
-                        Text { anchors.centerIn: parent; text: "S"; color: "#0c3430"; font.family: "Consolas"; font.pixelSize: 25; font.weight: Font.Bold }
-                    }
-                    Column {
-                        spacing: 2
-                        Text { text: "SERIAL"; color: C.Theme.text; font.family: "Consolas"; font.pixelSize: 18; font.weight: Font.Bold; font.letterSpacing: 2 }
-                        Text { text: "S T U D I O"; color: C.Theme.subtle; font.family: "Consolas"; font.pixelSize: 10 }
-                    }
-                }
-                Text { text: "开发工具"; color: C.Theme.subtle; font.pixelSize: 10; Layout.topMargin: 6; Layout.leftMargin: 12; Layout.bottomMargin: 3 }
-                Repeater {
-                    model: [{page:0,label:"串口终端",icon:">_",sub:"TERMINAL"},{page:3,label:"网络调试",icon:"↔",sub:"NETWORK"},
-                            {page:1,label:"协议解析",icon:"{}",sub:"PROTOCOL"},{page:4,label:"开发板总线",icon:"⌘",sub:"BOARD / SSH"},
-                            {page:5,label:"文件传输",icon:"⇄",sub:"FILES / SFTP"},
-                            {page:7,label:"HTTP / MQTT",icon:"☁",sub:"INTERNET"},{page:2,label:"设置与扩展",icon:"≡",sub:"SETTINGS"}]
-                    delegate: Rectangle {
-                        id: nav
-                        objectName: "nav" + modelData.page
-                        required property int index
-                        required property var modelData
-                        readonly property int page: modelData.page
-                        Layout.fillWidth: true; height: 42; radius: 10
-                        color: root.pageIndex === page ? C.Theme.accentFill : navMouse.containsMouse ? C.Theme.raised : "transparent"
-                        RowLayout {
-                            anchors.fill: parent; anchors.leftMargin: 12; spacing: 12
-                            Text { text: nav.modelData.icon; font.family: "Consolas"; font.pixelSize: 18; color: root.pageIndex === nav.page ? C.Theme.accent : C.Theme.muted; Layout.preferredWidth: 24 }
-                            Column {
-                                spacing: 3
-                                Text { text: nav.modelData.label; color: root.pageIndex === nav.page ? C.Theme.accent : C.Theme.muted; font.pixelSize: 13; font.weight: root.pageIndex === nav.page ? Font.DemiBold : Font.Normal }
-                                Text { text: nav.modelData.sub; color: C.Theme.subtle; font.family: "Consolas"; font.pixelSize: 8; font.letterSpacing: 1 }
-                            }
-                            Item { Layout.fillWidth: true }
-                            Row {
-                                visible:nav.page===2 && root.hasUpdates;spacing:4;Layout.rightMargin:8
-                                Rectangle {objectName:"appUpdateDot";visible:root.updater && root.updater.updateAvailable;width:6;height:6;radius:3;color:C.Theme.red}
-                                Rectangle {objectName:"catalogUpdateDot";visible:root.catalogUpdater && root.catalogUpdater.updateAvailable;width:6;height:6;radius:3;color:C.Theme.red}
-                            }
-                            Rectangle {visible:root.pageIndex===nav.page && !(nav.page===2 && root.hasUpdates);width:3;height:18;radius:1;color:C.Theme.accent;Layout.rightMargin:8}
-                        }
-                        MouseArea { id: navMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: {root.pageIndex = nav.page;navigation.close()} }
-                    }
-                }
-                Item { Layout.fillHeight: true }
-                Rectangle {
-                    visible:root.height>650;Layout.fillWidth: true; height: 108; radius: 12; color: C.Theme.consoleBg; border.color: C.Theme.line
-                    Column {
-                        anchors.fill: parent; anchors.margins: 14; spacing: 10
-                        Text { text: "当前会话"; color: C.Theme.subtle; font.pixelSize: 10 }
-                        Row {
-                            spacing: 7
-                            Rectangle { width: 6; height: 6; radius: 3; y: 5; color: root.activeBackend.connected ? C.Theme.accent : C.Theme.subtle }
-                            Text { width: 115; elide: Text.ElideRight; text: root.activeBackend.connected ? root.activeBackend.portName : "设备未连接"; color: C.Theme.text; font.pixelSize: 12 }
-                        }
-                        Text { text: root.activeBackend.connected ? "通信来源已就绪" : "准备好后，连接你的开发板"; color: C.Theme.subtle; font.pixelSize: 10 }
-                    }
-                }
-                C.ActionButton {
-                    objectName: "drawerThemeButton"
-                    Layout.fillWidth: true; Layout.topMargin: 10
-                    text: C.Theme.dark ? "☼   浅色外观" : "☾   深色外观"
-                    onClicked: { root.lightMode=C.Theme.dark; C.Theme.dark=!root.lightMode; root.backend.savePreference("dark", C.Theme.dark) }
-                }
-                Text { text: "v" + root.appVersion + " / WINDOWS"; color: C.Theme.subtle; font.family: "Consolas"; font.pixelSize: 9; Layout.topMargin: 12; Layout.bottomMargin: 4; Layout.leftMargin: 5 }
-            }
-        }
-    }
+    C.ToolsDrawer {id:navigation;hostWindow:root;onTaskRequested:function(task){root.openTask(task)}}
         ColumnLayout {
             anchors.fill:parent;anchors.margins:10;spacing:8
             RowLayout {
                 Layout.fillWidth: true; Layout.preferredHeight: 34;spacing:8
                 C.ActionButton {
-                    objectName:"navigationButton";text:"☰";implicitWidth:36;implicitHeight:32;onClicked:navigation.open();ToolTip.visible:hovered;ToolTip.text:root.hasUpdates?"切换页面 · 设置中有更新":"切换页面"
-                    Rectangle {objectName:"pendingUpdateDot";visible:root.hasUpdates;anchors.right:parent.right;anchors.top:parent.top;width:7;height:7;radius:4;color:C.Theme.red}
+                    objectName:"homeButton";text:"∿  SerialStudio";implicitHeight:32
+                    Accessible.name:"返回首页";helpText:"回到工作台首页，正在运行的会话保持打开。";onClicked:root.pageIndex=8
                 }
-                Column {
-                    spacing: 2
-                    Text { text: ["串口工作台","协议解析","设置与扩展","网络调试","开发板终端","文件传输","","HTTP / MQTT"][root.pageIndex]; color: C.Theme.text; font.pixelSize: 18; font.weight: Font.DemiBold }
-                    Text {visible:root.detailed && root.height>650;text:"Serial Studio · v"+root.appVersion;color:C.Theme.subtle;font.pixelSize:10}
+                Text {text:"/   "+root.pageTitle;color:C.Theme.muted;font.pixelSize:13}
+                Item {Layout.fillWidth:true}
+                Rectangle {
+                    objectName:"newSerialPortNotice";visible:opacity>0;width:Math.min(260,newPortsLabel.implicitWidth+18);height:25;radius:8
+                    opacity:root.pageIndex===0 && serialPage.portNotice ? 1 : 0
+                    color:C.Theme.panel;border.color:C.Theme.orange
+                    Behavior on opacity {NumberAnimation {duration:150}}
+                    Text {id:newPortsLabel;anchors.fill:parent;anchors.leftMargin:8;anchors.rightMargin:8;verticalAlignment:Text.AlignVCenter
+                          elide:Text.ElideRight;color:C.Theme.orange;font.pixelSize:11;text:serialPage.portNotice}
                 }
-                Item { Layout.fillWidth: true }
-                C.ActionButton {objectName:"themeButton";text:C.Theme.dark?"☼":"☾";implicitWidth:32;implicitHeight:30;onClicked:{root.lightMode=C.Theme.dark;root.backend.savePreference("dark",!root.lightMode)}}
-                C.ActionButton {objectName:"displayStyleButton";text:root.detailed?"详细显示":"简约显示";implicitHeight:32;onClicked:root.detailed=!root.detailed}
+                C.ActionButton {
+                    objectName:"navigationButton";text:"全部工具";implicitHeight:32
+                    helpText:"打开网络收发、离线样本和板载外设。"
+                    onClicked:navigation.open()
+                }
+                C.ActionButton {
+                    objectName:"settingsButton";text:"设置";implicitHeight:32
+                    helpText:"调整启动、外观、工具链、更新和代理；可返回刚才的工作页。"
+                    onClicked:root.openSettings()
+                    Rectangle {objectName:"appUpdateDot";visible:root.updater && root.updater.updateAvailable;width:6;height:6;radius:3;color:C.Theme.red;anchors.right:parent.right;anchors.top:parent.top}
+                    Rectangle {objectName:"catalogUpdateDot";visible:root.catalogUpdater && root.catalogUpdater.updateAvailable;width:6;height:6;radius:3;color:C.Theme.orange;anchors.right:parent.right;anchors.rightMargin:8;anchors.top:parent.top}
+                }
                 C.SelectBox {
-                    visible: root.pageIndex === 1; objectName: "parserSource"; implicitWidth: 130
+                    visible: root.pageIndex === 1 && !root.parserLinked; objectName: "parserSource"; implicitWidth: 130
                     model: ["串口来源", "网络来源"]; currentIndex: root.parserSource
                     onActivated: root.parserSource = currentIndex
                 }
-                Rectangle {
-                    width: 108; height: 30; radius: 15; color: root.activeBackend.connected ? C.Theme.accentFill : C.Theme.raised; border.color: C.Theme.line
-                    Row {
-                        anchors.centerIn: parent; spacing: 7
-                        Rectangle { width: 6; height: 6; radius: 3; y: 4; color: root.activeBackend.connected ? C.Theme.accent : C.Theme.subtle }
-                        Text { text: root.activeBackend.connected ? "通信已就绪" : "未连接设备"; color: root.activeBackend.connected ? C.Theme.accent : C.Theme.muted; font.pixelSize: 11 }
-                    }
-                }
+                C.ActionButton {visible:root.pageIndex===1;text:"返回收发";implicitHeight:32;onClicked:{root.pageIndex=root.parserReturnPage;root.parserLinked=false}}
+                C.ActionButton {visible:root.pageIndex===9 && root.sampleReturnPage!==8;text:root.sampleReturnPage===5?"返回文件":"返回解析";implicitHeight:32;onClicked:root.pageIndex=root.sampleReturnPage}
             }
             Rectangle {
                 visible: root.detailed && root.pageIndex === 0 && root.height >= 880
@@ -223,20 +266,87 @@ ApplicationWindow {
             }
             StackLayout {
                 Layout.fillWidth: true; Layout.fillHeight: true; currentIndex: root.pageIndex
-                Pages.TerminalPage { id:serialPage;backend: root.backend; settings:root.settings;quickCommands:root.quickCommands;discovery:root.discovery;detailed:root.detailed;onSaveRequested: saveDialog.open() }
-                Pages.ProtocolPage { id: protocolPage; backend: root.activeBackend;settings:root.settings;detailed:root.detailed;scope:root.parserSource===1?"network":"serial" }
-                Pages.SettingsPage {id:settingsPage;backend:root.backend;updater:root.updater;catalog:root.catalog;catalogUpdater:root.catalogUpdater;settings:root.settings;systemProxy:root.systemProxy;toolManager:root.toolManager;canReturn:root.toolsReturnPage>=0;detailed:root.detailed;appVersion:root.appVersion;onReturnRequested:{root.pageIndex=root.toolsReturnPage;root.toolsReturnPage=-1} onThemeToggleRequested:{root.lightMode=C.Theme.dark;C.Theme.dark=!root.lightMode;root.backend.savePreference("dark",C.Theme.dark)}}
-                Pages.TerminalPage {id:networkPage; backend: root.networkBackend; settings:root.settings;quickCommands:root.quickCommands;discovery:root.discovery;detailed:root.detailed;networkMode: true; onSaveRequested: saveDialog.open() }
-                Pages.BoardPage {id:boardPage;controller:root.board;discovery:root.discovery;settings:root.settings;quickCommands:root.quickCommands;detailed:root.detailed;serialBackend:root.backend;networkBackend:root.networkBackend;toolManager:root.toolManager;onToolSettingsRequested:function(componentId){root.showToolSettings(componentId)}}
-                Pages.TransferPage {id:transferPage;controller:root.transfer;files:root.files;settings:root.settings;detailed:root.detailed;toolManager:root.toolManager;onToolSettingsRequested:function(componentId){root.showToolSettings(componentId)}}
+                Pages.TerminalPage {
+                    id:serialPage;backend:root.backend;settings:root.settings;quickCommands:root.quickCommands;discovery:root.discovery
+                    detailed:root.detailed;compactRows:true;consoleFontSize:root.consoleFontSize;serialAccess:root.serialAccess;onSaveRequested:saveDialog.open()
+                    onParserRequested:root.openParser(0)
+                    onTaskUsed:function(target,sessionId,selection){root.rememberTask("serial",target,sessionId,selection)}
+                }
+                Pages.ProtocolPage {
+                    id:protocolPage;backend:root.parserSource===1?root.networkBackend:root.backend
+                    settings:root.settings;detailed:root.detailed;scope:root.parserSource===1?"network":"serial";sourceLinked:root.parserLinked
+                    sourceName:(root.parserSource===1?"网络来源":"串口来源")+" · "+(backend.portName || "未连接")
+                    onOfflineRequested:{root.sampleReturnPage=1;root.pageIndex=9;samplePage.chooseFile()}
+                }
+                Pages.SettingsPage {
+                    id:settingsPage;backend:root.backend;updater:root.updater;catalog:root.catalog;catalogUpdater:root.catalogUpdater
+                    settings:root.settings;systemProxy:root.systemProxy;toolManager:root.toolManager;canReturn:root.toolsReturnPage>=0
+                    detailed:root.detailed;appVersion:root.appVersion;restoreOnStartup:root.restoreOnStartup
+                    recentCaption:root.recentCaption;recentTime:root.recentTime;consoleFontSize:root.consoleFontSize
+                    onStartupPreferenceRequested:function(value){root.setStartupPreference(value)}
+                    onConsoleFontSizeRequested:function(value){if(!root.settings || root.settings.setValue("window/consoleFontSize",value))root.consoleFontSize=value}
+                    onReturnRequested:root.returnFromSettings()
+                    onDensityToggleRequested:root.detailed=!root.detailed
+                    onThemeToggleRequested:{root.lightMode=C.Theme.dark;C.Theme.dark=!root.lightMode;root.backend.savePreference("dark",C.Theme.dark)}
+                }
+                Pages.TerminalPage {
+                    id:networkPage;backend:root.networkBackend;settings:root.settings;quickCommands:root.quickCommands;discovery:root.discovery
+                    detailed:root.detailed;networkMode:true;consoleFontSize:root.consoleFontSize;onSaveRequested:saveDialog.open()
+                    onParserRequested:root.openParser(1)
+                    onTaskUsed:function(target,sessionId,selection){root.rememberTask("network",target,sessionId,selection)}
+                }
+                Pages.BoardPage {
+                    id:boardPage;controller:root.board;discovery:root.discovery;settings:root.settings;quickCommands:root.quickCommands;detailed:root.detailed
+                    serialBackend:root.backend;networkBackend:root.networkBackend;toolManager:root.toolManager;consoleFontSize:root.consoleFontSize
+                    onToolSettingsRequested:function(componentId){root.showToolSettings(componentId)}
+                    onSerialReturnRequested:root.pageIndex=0
+                    onConsoleZoomRequested:function(value){if(!root.settings || root.settings.setValue("window/consoleFontSize",value))root.consoleFontSize=value}
+                    onTerminalUsed:function(target,sessionId,selection){root.rememberTask("terminal",target,sessionId,selection)}
+                    onPeripheralsUsed:function(target,selection){root.rememberTask("peripherals",target,"",selection)}
+                }
+                Pages.TransferPage {
+                    id:transferPage;controller:root.transfer;files:root.files;settings:root.settings;detailed:root.detailed;toolManager:root.toolManager
+                    onToolSettingsRequested:function(componentId){root.showToolSettings(componentId)}
+                    onTaskUsed:function(task,target,selection){root.rememberTask(task,target,"",selection)}
+                    onSampleRequested:function(bytes,name,truncated){
+                        if(root.offlineSample && root.offlineSample.openSample(bytes,name,truncated)) {
+                            root.sampleReturnPage=5;root.pageIndex=9;samplePage.showSample()
+                        }
+                    }
+                }
                 Item {}
-                Pages.InternetPage {web:root.web;mqtt:root.mqtt;settings:root.settings;quickCommands:root.quickCommands;detailed:root.detailed}
+                Pages.InternetPage {
+                    id:internetPage;web:root.web;mqtt:root.mqtt;settings:root.settings;quickCommands:root.quickCommands;detailed:root.detailed
+                    onTaskUsed:function(task,target,selection){root.rememberTask(task,target,"",selection)}
+                }
+                Pages.HomePage {
+                    serialTarget:serialPage.boardAlias ? serialPage.boardAlias+" · "+serialPage.selectedPort : serialPage.selectedPort || "未选择串口"
+                    serialStatus:serialPage.baudText+" bps · "+serialPage.serialState
+                    terminalTarget:boardPage.terminalTarget;terminalStatus:boardPage.terminalTaskStatus
+                    fileTarget:transferPage.browserTarget;fileStatus:transferPage.browserStatus
+                    recentTarget:root.recentCaption;recentStatus:root.recentTime
+                    onTaskRequested:function(task){root.openTask(task)}
+                }
+                Pages.DataPanel {
+                    id:samplePage;objectName:"offlineSamplePage";workspace:root.offlineSample;settings:root.settings;scope:"offline";offline:true
+                    onSampleOpened:function(target){root.rememberTask("sample",target,"",{})}
+                }
             }
             RowLayout {
                 Layout.fillWidth: true; Layout.preferredHeight: 14
-                Text { text: root.settings && root.settings.error ? root.settings.error : root.activeBackend.lastError ? root.activeBackend.lastError : root.activeBackend.status; color: root.settings && root.settings.error || root.activeBackend.lastError ? C.Theme.red : C.Theme.subtle; font.pixelSize: 10; elide: Text.ElideRight; Layout.fillWidth: true }
-                Text { text: "UTF-8  ·  ASYNC I/O"; color: C.Theme.subtle; font.family: "Consolas"; font.pixelSize: 9 }
-                C.ActionButton { text: "重置统计"; implicitHeight: 24; implicitWidth: 68; font.pixelSize: 10; onClicked: root.activeBackend.resetStats() }
+                Text {
+                    text: root.settings && root.settings.error ? root.settings.error : root.pageIndex===8 ? "工作台首页" :
+                          (root.pageIndex===0 || root.pageIndex===3 || root.pageIndex===1) ? root.activeBackend.lastError || root.activeBackend.status : ""
+                    color: C.Theme.muted; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true
+                }
+                Text { visible:root.pageIndex===8;text:"启动行为可在设置中更改"; color:C.Theme.muted; font.pixelSize:11 }
+                Text {
+                    objectName:"serialPayloadPreview";visible:root.pageIndex===0 && !!serialPage.txSummary
+                    Layout.maximumWidth:Math.floor(root.width*0.64);elide:Text.ElideRight
+                    text:serialPage.txPreview.ok?"待发 "+serialPage.txSummary:serialPage.txSummary
+                    color:serialPage.txPreview.error?C.Theme.orange:C.Theme.muted;font.pixelSize:11
+                }
+                C.ActionButton { visible:root.pageIndex===0 || root.pageIndex===3 || root.pageIndex===1;text:"重置统计";implicitHeight:24;implicitWidth:68;font.pixelSize:10;onClicked:root.activeBackend.resetStats() }
             }
         }
     Rectangle {

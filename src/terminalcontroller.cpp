@@ -1,4 +1,5 @@
 #include "terminalcontroller.h"
+#include <QUuid>
 #include "toolpaths.h"
 #include <QCoreApplication>
 #include <QDir>
@@ -108,11 +109,33 @@ bool TerminalController::fail(const QString &message){m_status=message;emit chan
 void TerminalController::refresh()
 {
     if(!m_handle||active())return;
+    QString ending=QStringLiteral("电脑终端窗口已关闭");
 #ifdef Q_OS_WIN
+    DWORD code=0;
+    if(GetExitCodeProcess(static_cast<HANDLE>(m_handle),&code))ending+=QStringLiteral("（进程退出码 %1）").arg(code);
     CloseHandle(static_cast<HANDLE>(m_handle));
 #endif
     m_handle=nullptr;m_pid=0;m_started=0;m_mode=-1;m_poll.stop();m_connectionSummary.clear();
-    m_status=QStringLiteral("交互终端已关闭，请重新打开");emit changed();
+    m_status=ending;emit changed();
+}
+void TerminalController::recordTarget(int mode,const QVariantMap &config,const QString &target)
+{
+    m_lastMode=mode;m_lastConfig=config;m_targetTitle=target;
+}
+QVariantMap TerminalController::targetSelection() const
+{
+    if(m_lastMode<0)return {};
+    QVariantMap result{{"system",m_lastMode},{"transport",m_transport},{"presentation",m_embedded?0:1}};
+    if(m_transport=="ssh"){
+        result.insert("host",m_lastConfig.value("host").toString().trimmed());
+        result.insert("user",m_lastConfig.value("user","root").toString().trimmed());
+        result.insert("sshPort",m_lastConfig.value("port",22).toString());
+    }else if(m_transport=="adb")result.insert("serial",m_lastConfig.value("serial").toString());
+    else if(m_transport=="serial"){
+        result.insert("port",m_lastConfig.value("port").toString().trimmed());
+        result.insert("baud",m_lastConfig.value("baud",115200).toString());
+    }
+    return result;
 }
 bool TerminalController::launchSpec(int mode,const QVariantMap &config,QString *program,QStringList *arguments,QString *error)
 {
@@ -178,6 +201,8 @@ bool TerminalController::open(int mode,const QVariantMap &config)
         if(!m_serial.open(QIODevice::ReadWrite))return fail(QStringLiteral("无法打开串口 %1：%2。若串口工作台或其他程序已占用，请先断开。").arg(port,m_serial.errorString()));
         m_transport=transport;m_embedded=true;m_mode=mode;m_screen.reset();
         m_connectionSummary=QStringLiteral("串口 · %1 · %2 bps").arg(port).arg(baud);
+        recordTarget(mode,config,QStringLiteral("%1 · 串口").arg(port));
+        m_sessionId=QUuid::createUuid().toString(QUuid::WithoutBraces);
         m_status=QStringLiteral("串口交互已连接；Enter 发送回车，支持 ANSI 终端。设备须提供交互 Shell。");emit changed();return true;
     }
     QString program,error;QStringList arguments;
@@ -188,14 +213,15 @@ bool TerminalController::open(int mode,const QVariantMap &config)
     else if(transport=="adb")summary=QStringLiteral("ADB · %1").arg(config.value("serial").toString().trimmed().isEmpty()
         ?QStringLiteral("默认设备"):config.value("serial").toString().trimmed());
     else summary=mode==1?QStringLiteral("本机 · Windows PowerShell"):QStringLiteral("本机 · Windows CMD");
-    m_embedded=config.value("presentation","computer").toString()=="qt";
-    if(m_embedded){
-        m_transport=transport;
-        m_screen.reset();
+    const auto title=transport=="ssh" ? QStringLiteral("%1 · SSH").arg(summary.section(" · ",0,0)) : summary;
+    if(config.value("presentation","computer").toString()=="qt"){
         if(!m_pty.start(program,arguments,m_screen.columns(),m_screen.rows()))return fail(m_pty.error());
-        m_transport=transport;
+        m_embedded=true;m_transport=transport;m_screen.reset();
         m_connectionSummary=summary;
-        m_mode=mode;m_status=QStringLiteral("Qt 交互终端已打开；辅助指令默认只填入");emit changed();return true;
+        recordTarget(mode,config,title);
+        m_sessionId=QUuid::createUuid().toString(QUuid::WithoutBraces);
+        m_mode=mode;m_status=transport=="ssh"?QStringLiteral("本机 SSH 进程已启动；登录状态请看正文。"):QStringLiteral("Qt 交互终端已打开；辅助指令只填入");
+        emit changed();return true;
     }
 #ifdef Q_OS_WIN
     // 显式创建专用控制台；避免启动器继承无控制台测试环境中的标准句柄。
@@ -209,9 +235,12 @@ bool TerminalController::open(int mode,const QVariantMap &config)
         return fail(QStringLiteral("无法打开交互终端：Windows 错误 %1").arg(GetLastError()));
     CloseHandle(info.hThread);
     m_handle=info.hProcess;m_started=creationTime(info.hProcess);m_pid=info.dwProcessId;m_mode=mode;m_poll.start();
-    m_transport=transport;
+    m_embedded=false;m_transport=transport;
     m_connectionSummary=summary;
-    m_status=QStringLiteral("已打开 %1 终端；辅助输入只追加文字，不自动回车").arg(systems.at(mode));emit changed();return true;
+    recordTarget(mode,config,title);
+    m_sessionId=QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_status=transport=="ssh"?QStringLiteral("本机 SSH 进程已启动；请在独立窗口查看登录结果。"):
+        QStringLiteral("已打开 %1 独立终端；请在独立窗口操作。").arg(systems.at(mode));emit changed();return true;
 #else
     return fail(QStringLiteral("定向终端输入当前仅在 Windows 上支持"));
 #endif

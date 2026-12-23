@@ -10,7 +10,17 @@ Item {
     property var files: null
     property var toolManager: null
     signal toolSettingsRequested(string componentId)
+    signal taskUsed(string task, string target, var selection)
+    signal sampleRequested(var bytes, string name, bool truncated)
+    readonly property string browserTarget: browser.taskTarget
+    readonly property string browserStatus: browser.taskStatus
+    readonly property bool configReady: browser.configReady && (!settings || form.ready)
     property bool legacy: false
+    function showTask(singleTransfer) {
+        if((files && files.busy) || (controller && controller.busy))return
+        legacy=singleTransfer
+    }
+    function restoreTask(selection) {if(!legacy)browser.restoreTask(selection)}
     property var settings: null
     property bool detailed: false
     function options() {return {host:host.text,user:user.text,port:Number(port.text),key:key.text,remote:remote.text,overwrite:overwrite.checked}}
@@ -42,10 +52,13 @@ Item {
         Item {Layout.fillWidth:true}
     }
     FileBrowser {
+        id:browser
         anchors.fill:parent;anchors.topMargin:44
         visible:root.files!==null && !root.legacy
         files:root.files;settings:root.settings;transfer:root.controller;toolManager:root.toolManager
         onToolSettingsRequested:function(componentId){root.toolSettingsRequested(componentId)}
+        onTaskUsed:function(target,selection){root.taskUsed("files",target,selection)}
+        onSampleRequested:function(bytes,name,truncated){root.sampleRequested(bytes,name,truncated)}
     }
     RowLayout {
         anchors.fill: parent; spacing: 16
@@ -106,7 +119,8 @@ Item {
                     C.ActionButton {
                         objectName: "transferStart"; text: "开始传输"; primary: true; Layout.fillWidth: true; Layout.topMargin: 8
                         enabled: root.controller!==null && !root.controller.busy && (mode.currentIndex!==1 || overwrite.checked)
-                        onClicked: root.controller.start(mode.currentIndex,root.controller.localUrl(file.text),root.controller.localUrl(mode.currentIndex===2 ? file.text:folder.text),root.options())
+                        onClicked: if(root.controller.start(mode.currentIndex,root.controller.localUrl(file.text),root.controller.localUrl(mode.currentIndex===2 ? file.text:folder.text),root.options()))
+                            root.taskUsed("transfer",mode.currentText+" · "+(mode.currentIndex>0?host.text:folder.text),{})
                     }
                     C.ActionButton { text: "取消传输"; Layout.fillWidth: true; visible: root.controller && root.controller.busy; onClicked: root.controller.cancel() }
                 }

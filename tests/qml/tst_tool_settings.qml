@@ -31,17 +31,19 @@ TestCase {
         verify(h.visible);mouseClick(findChild(h,"missingTool-ssh"))
         compare(requested.count,1);compare(requested.signalArguments[0][0],"openssh");compare(tools.downloads,0)
         const p=createTemporaryObject(page,testCase);p.canReturn=true;returned.target=p;returned.clear()
-        p.showTools("openssh");wait(100);compare(p.focusedTool,"openssh");verify(p.contentItem.contentY>0)
+        p.showTools("openssh");wait(100);compare(p.focusedTool,"openssh");compare(p.section,2)
+        verify(findChild(p,"toolsSettingsPanel").visible)
         mouseClick(findChild(p,"returnFromTools"));compare(returned.count,1)
-        p.showUpdates();compare(p.contentItem.contentY,0)
+        p.showUpdates();compare(p.section,3);compare(p.sectionScroll.contentItem.contentY,0)
         tools.missing=false;tools.changed();tryCompare(h,"visible",false)
         h.tools=[];tools.missing=true;tools.changed();compare(h.visible,false)
     }
     function test_buttonsFitBothModes(){
         const p=createTemporaryObject(page,this)
-        verify(p!==null);wait(100)
+        verify(p!==null);p.showTools("openssh");wait(100)
         for(const advanced of [false,true]){
-            p.toolAdvanced=advanced;wait(100)
+            if(advanced)mouseClick(findChild(p,"toolPaths-openssh"))
+            compare(p.expandedTool,advanced?"openssh":"")
             const button=findChild(p,"toolOfficialButton")
             verify(button!==null)
             const point=button.mapToItem(p,button.width,0)

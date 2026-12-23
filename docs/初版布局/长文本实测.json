@@ -1,0 +1,120 @@
+[
+  {
+    "window": "860x570",
+    "px": 14,
+    "rows": [
+      {
+        "chars": 68,
+        "lines": 2,
+        "width": 611,
+        "occupied": 588,
+        "copy": true
+      },
+      {
+        "chars": 123,
+        "lines": 2,
+        "width": 611,
+        "occupied": 577,
+        "copy": true
+      },
+      {
+        "chars": 152,
+        "lines": 2,
+        "width": 611,
+        "occupied": 608,
+        "copy": true
+      },
+      {
+        "chars": 32,
+        "lines": 2,
+        "width": 611,
+        "occupied": 241,
+        "copy": true
+      },
+      {
+        "chars": 10,
+        "lines": 1,
+        "width": 611,
+        "occupied": 80,
+        "copy": true
+      },
+      {
+        "chars": 29,
+        "lines": 1,
+        "width": 611,
+        "occupied": 232,
+        "copy": true
+      }
+    ],
+    "contentHeight": 215,
+    "visibleHeight": 254,
+    "scrollEnd": true
+  },
+  {
+    "window": "760x500",
+    "px": 14,
+    "rows": [
+      {
+        "chars": 68,
+        "lines": 2,
+        "width": 511,
+        "occupied": 490,
+        "copy": true
+      },
+      {
+        "chars": 123,
+        "lines": 2,
+        "width": 511,
+        "occupied": 495,
+        "copy": true
+      },
+      {
+        "chars": 152,
+        "lines": 3,
+        "width": 511,
+        "occupied": 496,
+        "copy": true
+      },
+      {
+        "chars": 32,
+        "lines": 2,
+        "width": 511,
+        "occupied": 241,
+        "copy": true
+      },
+      {
+        "chars": 10,
+        "lines": 1,
+        "width": 511,
+        "occupied": 80,
+        "copy": true
+      },
+      {
+        "chars": 29,
+        "lines": 1,
+        "width": 511,
+        "occupied": 232,
+        "copy": true
+      }
+    ],
+    "contentHeight": 231,
+    "visibleHeight": 184,
+    "scrollEnd": true
+  },
+  {
+    "window": "760x500",
+    "px": 17,
+    "rows": [
+      {
+        "chars": 504,
+        "lines": 7,
+        "width": 688,
+        "occupied": 675,
+        "copy": true
+      }
+    ],
+    "contentHeight": 146,
+    "visibleHeight": 184,
+    "scrollEnd": true
+  }
+]

@@ -7,6 +7,78 @@
 class RemoteFilesTests: public QObject {
     Q_OBJECT
 private slots:
+    void limitsPreviewToListedRegularText()
+    {
+        for(const auto &kind:QStringList{"local","adb"}){
+            QTemporaryDir dir(QCoreApplication::applicationDirPath()+"/bounded-preview-XXXXXX");
+            QVERIFY(dir.isValid());
+            const auto name=QStringLiteral("中文 日志 '1'.log");
+            const QByteArray prefix=QByteArray(65535,'A');
+            const QByteArray source=prefix+QStringLiteral("板卡").toUtf8()+"\r\n"+QByteArray(150000,'B');
+            QFile text(dir.filePath(name));
+            QVERIFY(text.open(QIODevice::NewOnly|QIODevice::WriteOnly));QCOMPARE(text.write(source),source.size());text.close();
+            QFile binary(dir.filePath("binary.log"));
+            QVERIFY(binary.open(QIODevice::NewOnly|QIODevice::WriteOnly));QCOMPARE(binary.write("x\0abc",5),5);binary.close();
+            QFile empty(dir.filePath("empty.log"));
+            QVERIFY(empty.open(QIODevice::NewOnly|QIODevice::WriteOnly));empty.close();
+            QVERIFY(QDir(dir.path()).mkdir("sub"));
+            QString path=dir.path();QVariantMap options;
+            if(kind=="adb"){
+                path="/"+path.left(1).toLower()+path.mid(2);
+                options={{"adb",QCoreApplication::applicationFilePath()},{"serial","fixture"}};
+            }
+            RemoteFiles browser;
+            QVERIFY(browser.browse(kind,path,options));QTRY_VERIFY(!browser.busy());QVERIFY2(browser.success(),qPrintable(browser.status()));
+            QCOMPARE(browser.entries().size(),4);
+            auto id=[&](const QString &wanted) {
+                for(const auto &row:browser.entries())if(row.toMap().value("name")==wanted)return row.toMap().value("id").toString();
+                return QString();
+            };
+            const auto textId=id(name);
+            QVERIFY(!textId.isEmpty());
+            QVERIFY(!browser.readPreview(path+"/not-listed.log"));
+            QVERIFY(!browser.readPreview(id("sub")));
+            QVERIFY(browser.readPreview(textId));QTRY_VERIFY(!browser.busy());QVERIFY2(browser.success(),qPrintable(browser.status()));
+            const auto preview=browser.preview();
+            QCOMPARE(preview.value("path").toString(),textId);
+            QCOMPARE(preview.value("text").toString(),QString::fromLatin1(prefix));
+            QCOMPARE(preview.value("bytes").toByteArray(),prefix);
+            QCOMPARE(preview.value("length").toInt(),65535);
+            QVERIFY(preview.value("truncated").toBool());
+            QVERIFY(browser.listed());QCOMPARE(browser.path(),path);QCOMPARE(browser.entries().size(),4);
+            const auto exportUrl=QUrl::fromLocalFile(dir.filePath("预览.txt"));
+            QVERIFY(!browser.savePreview(QUrl::fromLocalFile(text.fileName())));
+            QVERIFY(browser.savePreview(exportUrl));
+            QFile saved(exportUrl.toLocalFile());
+            QVERIFY(saved.open(QIODevice::ReadOnly));QCOMPARE(saved.readAll(),prefix);
+            QVERIFY(text.open(QIODevice::ReadOnly));QCOMPARE(text.readAll(),source);text.close();
+            QVERIFY(browser.readPreview(id("binary.log")));QTRY_VERIFY(!browser.busy());
+            QVERIFY(!browser.success());QVERIFY(browser.status().contains("UTF-8"));QVERIFY(browser.preview().isEmpty());
+            QVERIFY(browser.readPreview(id("empty.log")));QTRY_VERIFY(!browser.busy());QVERIFY2(browser.success(),qPrintable(browser.status()));
+            QVERIFY(!browser.preview().value("truncated").toBool());
+            QCOMPARE(browser.preview().value("length").toInt(),0);
+            if(kind=="adb"){
+                browser.adb()->setPersistenceEnabled(false);
+                browser.adb()->setExecutablePath(QCoreApplication::applicationFilePath());
+                browser.adb()->setEnabled(true);
+                QTRY_COMPARE(browser.adb()->devices().size(),2);
+                browser.adb()->setSelectedSerial("different");
+                QCOMPARE(browser.adb()->selectedSerial(),QString("different"));
+                QVERIFY(!browser.readPreview(textId));
+                QVERIFY(browser.preview().isEmpty());
+            }
+        }
+    }
+    void parentNeverStepsOutOfShareRoot()
+    {
+        QCOMPARE(RemoteFiles::directoryParent("local","//server/share/a/b").toString(),QString("//server/share/a"));
+        QCOMPARE(RemoteFiles::directoryParent("local","//server/share/a/").toString(),QString("//server/share"));
+        QVERIFY(!RemoteFiles::directoryParent("local","//server/share").isValid());
+        QCOMPARE(RemoteFiles::directoryParent("adb","/var/log/").toString(),QString("/var"));
+        QCOMPARE(RemoteFiles::directoryParent("adb","/var").toString(),QString("/"));
+        QVERIFY(!RemoteFiles::directoryParent("adb","/").isValid());
+        QVERIFY(!RemoteFiles::directoryParent("sftp","/C:/").isValid());
+    }
     void deleteListedEntriesAcrossBackends() {
         for(const auto &kind:QStringList{"local","mtp","adb"}) {
             QTemporaryDir dir(QCoreApplication::applicationDirPath()+"/delete-endpoint-XXXXXX");QVERIFY(dir.isValid());
@@ -240,6 +312,10 @@ private slots:
 int main(int argc,char **argv) {
     QCoreApplication app(argc,argv);
     const auto args=app.arguments();
+    if(args==QStringList{args.first(),"devices","-l"}){
+        QFile out;if(!out.open(stdout,QIODevice::WriteOnly))return 21;
+        out.write("List of devices attached\nfixture device\ndifferent device\n");return 0;
+    }
     // 测试专用ADB替身：exec-out透传到真实sh，push/pull仅复制临时夹具。
     if(args.size()>3 && args[1]=="-s") {
         if(args[2]!="fixture")return 17;

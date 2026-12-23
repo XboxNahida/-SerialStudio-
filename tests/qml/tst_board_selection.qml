@@ -27,6 +27,9 @@ TestCase {
         property bool active: false
         property bool embedded: true
         property bool inputBusy: false
+        property string sessionId: active ? "terminal-fixture" : ""
+        property bool canReopen: false
+        property string targetTitle: ""
         property int mode: -1
         property string status: "尚未打开"
         property string connectionSummary: "root@board-a:22"
@@ -36,7 +39,7 @@ TestCase {
         property int lastMode: -1
         property string lastFill: ""
         function open(mode,config) {openCount++;lastMode=mode;lastConfig=config;return true}
-        function commands() {return []}
+        function commands() {return [{id:"fixture-editor-key",title:"编辑器按键",interaction:"editor-key",example:"Esc"}]}
         function fill(text) {lastFill=text;return true}
     }
     QtObject {
@@ -45,9 +48,24 @@ TestCase {
         property bool busy: false
         property bool success: true
         property string output: ""
+        property var terminalSessions: []
+        property int terminalIndex: 0
         function openTerminal(config) {terminalStub.openCount++}
     }
-    QtObject {id: backendStub;property string status:"测试";property var ports:[];function refreshPorts(){}}
+    QtObject {
+        id:backendStub
+        property string status:"测试"
+        property var ports:[]
+        property bool connected:false
+        property string portName:""
+        function refreshPorts(){}
+    }
+    QtObject {
+        id: quickStub
+        property var saved: []
+        signal changed()
+        function entries(scope) {return scope==="terminal-cmd"?saved:[]}
+    }
     QtObject {
         id: settingsStub
         property var values: ({})
@@ -55,10 +73,11 @@ TestCase {
         function value(key,fallback) {return values[key]===undefined ? fallback : values[key]}
         function setValue(key,value) {const next=Object.assign({},values);next[key]=value;values=next;return true}
     }
-    Component {id: factory;App.BoardPage {controller:boardStub;serialBackend:backendStub;networkBackend:backendStub;settings:settingsStub}}
+    Component {id: factory;App.BoardPage {controller:boardStub;serialBackend:backendStub;networkBackend:backendStub;settings:settingsStub;quickCommands:quickStub}}
     function create(values) {
         if(page){page.destroy();wait(10)}
         settingsStub.values=values || ({});adbStub.executablePath="";adbStub.selectedSerial="";terminalStub.openCount=0;terminalStub.active=false;terminalStub.mode=-1
+        quickStub.saved=[];quickStub.changed()
         page=factory.createObject(testCase,{width:1080,height:700});verify(page!==null);verify(waitForPolish(page));wait(50)
     }
     function init() {create({})}
@@ -95,20 +114,20 @@ TestCase {
         panel.selection={text:"GG",hex:true,newline:""};panel.chosen("GG")
         compare(findChild(page,"boardTx").text,"01 FF 0A");verify(panel.localError.length>0)
     }
-    function test_terminalQuickRejectsHexAndNeverAppendsNewline() {
+    function test_commonCommandsKeepHexAndEditorKeysOutAndNeverAppendNewline() {
+        page.chooseTerminalMode("local")
         findChild(page,"terminalMode").currentIndex=2;terminalStub.mode=2;terminalStub.active=true;terminalStub.lastFill=""
-        const panel=findChild(page,"terminalQuick");verify(panel!==null)
-        panel.selection={text:"65 78 69 74",hex:true,newline:""};panel.chosen("65 78 69 74")
-        compare(terminalStub.lastFill,"");verify(panel.localError.indexOf("HEX")>=0)
-        panel.selection={text:"whoami",hex:false,newline:"\r\n"};panel.chosen("whoami")
-        compare(terminalStub.lastFill,"whoami");verify(panel.localError.indexOf("回车")>=0)
-        terminalStub.active=false
-    }
-    function test_terminalQuickRejectsEditorKeys() {
-        findChild(page,"terminalMode").currentIndex=2;terminalStub.mode=2;terminalStub.active=true;terminalStub.lastFill=""
-        const panel=findChild(page,"terminalQuick")
-        panel.selection={text:"Ctrl+O",interaction:"editor-key",hex:false};panel.chosen("Ctrl+O")
-        compare(terminalStub.lastFill,"");verify(panel.localError.indexOf("指令助手")>=0)
+        quickStub.saved=[
+            {id:"hex",title:"旧十六进制",text:"65 78 69 74",hex:true,favorite:true,newline:""},
+            {id:"key",title:"旧编辑器按键",text:"Esc",interaction:"editor-key",favorite:true},
+            {id:"whoami",title:"当前用户名",text:"whoami",hex:false,favorite:true,newline:"\r\n"}
+        ];quickStub.changed()
+        findChild(page,"commandAssistantButton").clicked()
+        const panel=findChild(page,"terminalCommandsPanel");verify(panel!==null)
+        tryCompare(panel,"opened",true)
+        compare(panel.allEntries.length,1);compare(panel.preview,"whoami")
+        verify(panel.fill())
+        compare(terminalStub.lastFill,"whoami")
     }
     function test_activeSessionDoesNotDisplayBusAddressDraft() {
         const drawer=findChild(page,"boardDrawer");drawer.open();tryCompare(drawer,"position",1)
@@ -127,22 +146,24 @@ TestCase {
         verify(!summary.visible)
     }
     function test_unifiedSystemsAndConnectionChoices() {
-        const bus=findChild(page,"boardBus"), mode=findChild(page,"terminalMode")
+        const bus=findChild(page,"boardBus")
         compare(bus.count,4);compare(bus.currentText,"系统交互终端")
-        const connection=findChild(page,"terminalConnection")
-        verify(connection!==null)
-        mode.currentIndex=1
-        compare(page.terminalTransport,"local")
-        connection.currentIndex=1
-        compare(page.terminalTransport,"ssh")
-        verify(page.showSshConfig)
-        mode.currentIndex=3
-        compare(page.terminalTransport,"adb")
-        connection.currentIndex=2
-        compare(page.terminalTransport,"serial")
-        compare(findChild(page,"terminalPresentation").currentIndex,0)
-        verify(!findChild(page,"terminalPresentation").enabled)
-        compare(terminalStub.openCount,0)
+        for(const selection of [{kind:"local",mode:1},{kind:"ssh",mode:0},{kind:"adb",mode:3},{kind:"serial",mode:0}]){
+            create({})
+            verify(page.terminalPicker)
+            page.chooseTerminalMode(selection.kind)
+            compare(page.terminalTransport,selection.kind)
+            compare(findChild(page,"terminalMode").currentIndex,selection.mode)
+            verify(!page.terminalPicker)
+            compare(terminalStub.openCount,0)
+            if(selection.kind==="ssh")verify(page.showSshConfig)
+            if(selection.kind==="serial"){
+                page.advanced=true
+                const drawer=findChild(page,"boardDrawer");drawer.open();tryCompare(drawer,"opened",true)
+                compare(findChild(page,"terminalPresentation").currentIndex,0)
+                verify(!findChild(page,"terminalPresentation").visible)
+            }
+        }
     }
     function test_legacyInfoAndTerminalMerge() {
         create({"board/bus":3});compare(findChild(page,"boardBus").currentIndex,3);verify(page.interactive)
@@ -150,7 +171,7 @@ TestCase {
     }
     function test_crossSystemConfigAndSerialPersistence() {
         const mode=findChild(page,"terminalMode"), connection=findChild(page,"terminalConnection")
-        mode.currentIndex=1;connection.currentIndex=1
+        page.chooseTerminalMode("local");connection.currentIndex=1
         findChild(page,"sshHost").text="192.0.2.50"
         page.openTerminal()
         compare(terminalStub.lastMode,1);compare(terminalStub.lastConfig.transport,"ssh")

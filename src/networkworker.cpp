@@ -1,9 +1,19 @@
 #include "networkworker.h"
 #include "systemproxy.h"
+#include <QNetworkDatagram>
 #include <QTcpSocket>
 #include <QTcpServer>
 #include <QUdpSocket>
 #include <QTimer>
+
+namespace {
+QString endpoint(const QHostAddress &address, int port)
+{
+    const auto host = address.toString();
+    return (address.protocol() == QAbstractSocket::IPv6Protocol ? QStringLiteral("[%1]").arg(host) : host)
+        + QStringLiteral(":%1").arg(port);
+}
+}
 
 quint16 NetworkWorker::localPort() const
 { return m_udp ? m_udp->localPort() : m_server ? m_server->serverPort() : m_tcp ? m_tcp->localPort() : 0; }
@@ -35,7 +45,7 @@ void NetworkWorker::open(const QVariantMap &c)
         connect(m_timeout, &QTimer::timeout, this, [this] { emit fault(QStringLiteral("TCP 连接超时")); close(); });
         connect(m_tcp, &QTcpSocket::connected, this, [this] {
             if (m_timeout) m_timeout->stop();
-            emit opened(QStringLiteral("TCP 已连接 · %1:%2").arg(m_host).arg(m_targetPort), true);
+            emit opened(QStringLiteral("TCP 已连接 · %1").arg(endpoint(m_tcp->peerAddress(), m_tcp->peerPort())), true, localPort());
         });
         m_timeout->start(10000); m_tcp->connectToHost(m_host, m_targetPort);
     } else if (m_mode == 1) {
@@ -45,12 +55,12 @@ void NetworkWorker::open(const QVariantMap &c)
                 auto peer = m_server->nextPendingConnection();
                 if (m_tcp) { peer->abort(); peer->deleteLater(); continue; }
                 attach(peer);
-                emit availability(true, QStringLiteral("TCP 对端 · %1:%2").arg(peer->peerAddress().toString()).arg(peer->peerPort()));
+                emit availability(true, QStringLiteral("TCP 对端已接入 · %1").arg(endpoint(peer->peerAddress(), peer->peerPort())));
                 drain();
             }
         });
         if (!m_server->listen(address, m_targetPort)) { emit fault(m_server->errorString()); close(); return; }
-        emit opened(QStringLiteral("TCP 监听 · %1:%2 · 等待对端").arg(m_host).arg(localPort()), false);
+        emit opened(QStringLiteral("TCP 监听 · %1 · 等待对端").arg(endpoint(address, localPort())), false, localPort());
     } else {
         QHostAddress bind;
         if (!bind.setAddress(c.value("bind", "0.0.0.0").toString())) {
@@ -59,7 +69,7 @@ void NetworkWorker::open(const QVariantMap &c)
         m_udp = new QUdpSocket(this); m_udp->setReadBufferSize(262144);
         connect(m_udp, &QUdpSocket::readyRead, this, &NetworkWorker::drain);
         if (!m_udp->bind(bind, quint16(local))) { emit fault(m_udp->errorString()); close(); return; }
-        emit opened(QStringLiteral("UDP 本地 %1:%2 → %3:%4").arg(bind.toString()).arg(localPort()).arg(m_host).arg(m_targetPort), true);
+        emit opened(QStringLiteral("UDP 已绑定 · %1 → %2").arg(endpoint(bind, localPort()), endpoint(address, m_targetPort)), true, localPort());
     }
 }
 void NetworkWorker::attach(QTcpSocket *socket)
@@ -78,7 +88,7 @@ void NetworkWorker::attach(QTcpSocket *socket)
         if (socket->bytesAvailable()) emit fault(QStringLiteral("TCP 对端断开时仍有未处理数据，本次采集不完整"));
         if (!m_server) { close(); return; }
         socket->disconnect(this); socket->deleteLater(); m_tcp = nullptr;
-        emit availability(false, QStringLiteral("TCP 监听中 · 对端已断开，等待新连接"));
+        emit availability(false, QStringLiteral("TCP 监听 · %1 · 对端已断开，等待新连接").arg(endpoint(m_server->serverAddress(), localPort())));
     });
 }
 void NetworkWorker::close()
@@ -106,16 +116,21 @@ void NetworkWorker::drain()
 {
     while (m_inflight < 8) {
         QByteArray bytes;
+        QString senderEndpoint;
         bool fromTarget = true;
         if (m_udp && m_udp->hasPendingDatagrams()) {
-            bytes.resize(m_udp->pendingDatagramSize());
-            QHostAddress sender; quint16 senderPort = 0;
-            const auto count = m_udp->readDatagram(bytes.data(), bytes.size(), &sender, &senderPort);
-            if (count < 0) { emit fault(m_udp->errorString()); break; }
+            const auto datagram = m_udp->receiveDatagram();
+            if (!datagram.isValid()) { emit fault(m_udp->errorString()); break; }
+            bytes = datagram.data();
+            const auto sender = datagram.senderAddress();
+            const auto senderPort = datagram.senderPort();
             fromTarget = sender.isEqual(QHostAddress(m_host), QHostAddress::TolerantConversion) && senderPort == m_targetPort;
-        } else if (m_tcp && m_tcp->bytesAvailable()) bytes = m_tcp->read(32768);
-        else break;
-        ++m_inflight; emit received(bytes, fromTarget);
+            senderEndpoint = endpoint(sender, senderPort);
+        } else if (m_tcp && m_tcp->bytesAvailable()) {
+            bytes = m_tcp->read(32768);
+            senderEndpoint = endpoint(m_tcp->peerAddress(), m_tcp->peerPort());
+        } else break;
+        ++m_inflight; emit received(bytes, fromTarget, senderEndpoint);
     }
     if (m_inflight >= 8 && ((m_tcp && m_tcp->bytesAvailable() >= 262144) || (m_udp && m_udp->hasPendingDatagrams()))) {
         emit fault(QStringLiteral("网络接收积压超限，已关闭；本次采集可能不完整")); close();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QString>
+#include <QVariant>
 #include <QVariantList>
 #include <atomic>
 #include <functional>
@@ -13,7 +14,8 @@ struct Result {
     QString error;
 };
 Result roots();
-Result list(const QString &id);
+// 无效 QVariant 表示无父级；空字符串表示返回便携设备根列表。
+Result list(const QString &id, QVariant *parentId = nullptr);
 // 仅复制单个文件，禁止覆盖。空字符串代表成功，否则是中文错误信息。
 // 回调在调用线程执行；取消/驱动失败可能留下部分文件，本接口不会删除文件。
 QString copy(const QString &sourceId, const QString &destinationFolderId,

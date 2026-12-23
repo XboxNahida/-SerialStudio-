@@ -8,9 +8,18 @@ import "../components" as C
 C.Panel {
     id: root
     required property var workspace
+    objectName: offline ? "offlineSamplePage":"liveDataPanel"
     property var settings: null
     property bool detailed: false
     property string scope: "serial"
+    property bool offline: false
+    signal sampleOpened(string target)
+    signal offlineRequested()
+    function chooseFile() {if(offline && workspace)openDialog.open()}
+    function showSample() {output.currentIndex=5}
+    function applyBinary(rule) {format.currentIndex=3;schema.text=rule;live.checked=true;return applyRules(true)}
+    onVisibleChanged:if(!visible && openDialog && openDialog.visible)openDialog.close()
+    property alias ruleDraft: schema.text
     property alias showRules: rulesToggle.checked
     property string lastMedia: ""
     property string restoreError: ""
@@ -61,7 +70,7 @@ C.Panel {
             if(applied && root.workspace && typeof root.workspace.configure==="function") {
                 if(!root.configureWorkspace(applied.format,applied.schema,false))root.restoreError=root.workspace.error || "已保存数据规则恢复失败"
                 root.workspace.enabled=live.checked
-            } else root.applyRules(false)
+            } else if(!root.offline)root.applyRules(false)
             const folder=root.settings.value(scope+"/openFolder","")
             const saveFolder=root.settings.value(scope+"/saveFolder","")
             if(folder)openDialog.currentFolder=folder
@@ -73,7 +82,14 @@ C.Panel {
         id: openDialog; title: "载入数据或媒体文件"
         onCurrentFolderChanged:if(form.ready && !form.restoring && root.settings)root.settings.setValue("data/"+root.scope+"/openFolder",currentFolder.toString())
         nameFilters: ["常用数据与媒体 (*.txt *.json *.csv *.bin *.png *.jpg *.jpeg *.bmp *.gif *.wav *.mp3 *.flac *.ogg *.mp4 *.mkv *.avi)","所有文件 (*)"]
-        onAccepted: if(root.workspace)root.workspace.openFile(selectedFile,root.formats[fileFormat.currentIndex])
+        onAccepted: {
+            if(!root.offline || !root.workspace)return
+            const selected=root.formats[fileFormat.currentIndex]
+            if(selected==="binary" && !root.configureWorkspace("binary",schema.text,true))return
+            if(!root.workspace.openFile(selectedFile,selected))return
+            if(!root.workspace.mediaKind)output.currentIndex=root.workspace.sampleLabel?5:0
+            root.sampleOpened(decodeURIComponent(selectedFile.toString().split("/").pop()))
+        }
     }
     FileDialog {
         id: saveDialog; title: "收集有效帧载荷到新文件"; fileMode: FileDialog.SaveFile
@@ -83,10 +99,11 @@ C.Panel {
     }
     Connections {
         target: root.workspace
+        ignoreUnknownSignals:true
         function onChanged() {
             root.restoreChartField()
             chart.requestPaint()
-            if(root.workspace.mediaUrl.toString()!==root.lastMedia) {
+            if(root.offline && root.workspace.mediaUrl.toString()!==root.lastMedia) {
                 root.lastMedia=root.workspace.mediaUrl.toString()
                 if(root.workspace.mediaKind==="image")output.currentIndex=2
                 if(root.workspace.mediaKind==="video")output.currentIndex=3
@@ -97,7 +114,7 @@ C.Panel {
     ColumnLayout {
         anchors.fill: parent; anchors.margins: 14; spacing: 9
         RowLayout {
-            Text { text: "数据解释与输出"; color: C.Theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
+            Text { text: root.offline?"离线试解":output.currentIndex===1?"字段趋势":"实时字段解释"; color: C.Theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
             Item { Layout.fillWidth: true }
             C.ActionButton {id:rulesToggle;objectName:"dataRulesToggle";checkable:true;checked:false; text: root.showRules ? "收起规则" : "数据规则"; implicitHeight: 28}
             C.ActionButton { text: "清空"; implicitHeight: 28; enabled: root.workspace!==null; onClicked: root.workspace.clear() }
@@ -106,12 +123,13 @@ C.Panel {
             visible: root.showRules
             C.SelectBox { id: format; objectName: "dataFormat"; model: ["UTF-8 文本","JSON 对象/数组","CSV 单行","自定义二进制字段","HEX 字节"]; implicitWidth: 165 }
             C.ActionButton {
-                objectName: "applyDataButton"; text: "应用数据规则"; primary: true; implicitHeight: 36; enabled: root.workspace!==null
+                objectName: "applyDataButton"; visible:!root.offline; text: "应用到会话"; primary: true; implicitHeight: 36; enabled: root.workspace!==null
+                helpText:"将数据解释规则用于当前会话之后的数据，并重新开始统计趋势。"
                 onClicked: if(root.applyRules(true))root.showRules=false
             }
-            CheckBox {id:live;objectName:"dataLive"; text: "实时解析"; checked: root.workspace ? root.workspace.enabled:false; enabled: root.workspace!==null; onToggled: root.workspace.enabled=checked;palette.windowText:C.Theme.text}
+            CheckBox {id:live;objectName:"dataLive"; visible:!root.offline; text: "实时解析"; checked: root.workspace ? root.workspace.enabled:false; enabled: root.workspace!==null; onToggled: root.workspace.enabled=checked;palette.windowText:C.Theme.text}
         }
-        Text {visible:!root.showRules;Layout.fillWidth:true;color:C.Theme.muted;font.pixelSize:11;text:format.currentText+" · "+(live.checked?"实时解析":"解析暂停")}
+        Text {visible:!root.offline && !root.showRules;Layout.fillWidth:true;color:C.Theme.muted;font.pixelSize:11;text:format.currentText+" · "+(live.checked?"实时解析":"解析暂停")}
         ScrollView {
             visible: root.showRules && format.currentIndex===3; Layout.fillWidth: true; Layout.preferredHeight: 105
             TextArea {
@@ -126,16 +144,23 @@ C.Panel {
             text: "偏移从有效载荷第 0 字节起；自定义分帧去掉头尾。字段支持 u8/i8/u16/i16/u32/i32/f32/f64/utf8/hex，字符串需 length。"
         }
         RowLayout {
+            visible:root.offline
             C.SelectBox {
                 id: fileFormat; objectName: "fileFormat"; Layout.fillWidth: true; implicitWidth: 150
                 model: ["文件：自动识别","TXT · UTF-8","JSON","CSV","BIN · 当前字段规则","HEX · 原始文件","PNG 图片","JPEG 图片","BMP 图片","GIF 图片（首帧）","WAV 音频","MP3 音频","FLAC 音频","OGG 音频","MP4 视频","MKV 视频","AVI 视频"]
             }
-            C.ActionButton { text: "载入文件"; implicitHeight: 34; enabled: root.workspace!==null; onClicked: openDialog.open() }
-            C.ActionButton { text: root.workspace && root.workspace.capturing ? "完成收集" : "收集载荷"; implicitHeight: 34; enabled: root.workspace!==null; onClicked: root.workspace.capturing ? root.workspace.finishCapture() : saveDialog.open() }
-            C.ActionButton { visible: root.workspace && root.workspace.capturing; text: "取消"; implicitHeight: 34; onClicked: root.workspace.cancelCapture() }
+            C.ActionButton { text: root.workspace && root.workspace.sampleLabel ? "替换样本":"载入文件"; implicitHeight: 34; enabled: root.workspace!==null; onClicked: root.chooseFile() }
         }
         RowLayout {
-            C.SelectBox { id: output; objectName: "dataOutput"; implicitWidth: 130; model: ["文字","图表","图片","视频","音乐 / 音频"]; onCurrentIndexChanged: chart.requestPaint() }
+            visible:!root.offline && (root.showRules || (root.workspace && root.workspace.capturing))
+            C.ActionButton { text: root.workspace && root.workspace.capturing ? "完成收集" : "收集有效载荷"; implicitHeight: 34; enabled: root.workspace!==null;helpText:"只写入之后收到的有效载荷，最多 256 MiB。"; onClicked: root.workspace.capturing ? root.workspace.finishCapture() : saveDialog.open() }
+            C.ActionButton { visible: root.workspace && root.workspace.capturing; text: "取消"; implicitHeight: 34; onClicked: root.workspace.cancelCapture() }
+            Text {text:"仅有效载荷 · 上限 256 MiB";color:C.Theme.subtle;font.pixelSize:10}
+        }
+        RowLayout {
+            C.SelectBox { id: output; objectName: "dataOutput"; implicitWidth: 130; model: root.offline ?
+                ["文字","趋势","图片","视频","音乐 / 音频","样本字段"] : ["文字","字段趋势"]; onCurrentIndexChanged: chart.requestPaint() }
+            C.ActionButton {visible:!root.offline;text:"离线试解";implicitHeight:30;onClicked:root.offlineRequested()}
             C.CopyTextButton {objectName:"copyDataText";visible:output.currentIndex===0;editor:dataText}
             C.SelectBox {
                 id: field; objectName: "chartField"; visible: output.currentIndex===1; Layout.fillWidth: true
@@ -147,11 +172,13 @@ C.Panel {
             }
             Text {
                 Layout.fillWidth: output.currentIndex!==1; elide: Text.ElideRight; font.pixelSize: 10; color: C.Theme.subtle
-                text: root.workspace && root.workspace.capturing ? "正在收集 "+root.workspace.captured+" 字节" : "图表最多 256 样本；媒体需完整文件"
+                text: root.workspace && root.workspace.capturing ? "正在收集 "+root.workspace.captured+" 字节" :
+                    root.offline ? "媒体需完整文件" : "仅显示最近 256 个数值样本"
             }
         }
         Text { visible: !!text; text: root.restoreError || form.error || (root.workspace ? root.workspace.error:"数据工作区未加载"); color: C.Theme.red; wrapMode: Text.Wrap; Layout.fillWidth: true; font.pixelSize: 11 }
         Rectangle {
+            visible:!root.offline || output.currentIndex!==5
             Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 100; radius: 8; color: C.Theme.consoleBg; border.color: C.Theme.line; clip: true
             ScrollView {
                 anchors.fill: parent; anchors.margins: 10; visible: output.currentIndex===0
@@ -215,6 +242,11 @@ C.Panel {
                 }
             }
         }
-        Text {visible:root.detailed; text: "收集仅写入有效帧载荷（不含自定义头尾），最大 256 MiB；完成后载入文件预览。"; color: C.Theme.subtle; font.pixelSize: 10; Layout.fillWidth: true; wrapMode: Text.Wrap }
+        SampleInspector {
+            visible:root.offline && output.currentIndex===5
+            Layout.fillWidth:true;Layout.fillHeight:true;workspace:root.workspace
+            packet:root.offline && root.workspace && root.workspace.samplePacket!==undefined?root.workspace.samplePacket:({})
+            schema:root.ruleDraft
+        }
     }
 }

@@ -1,4 +1,4 @@
-param([switch]$SkipBuild, [switch]$TestPackage)
+param([switch]$SkipBuild, [switch]$TestPackage, [string]$ReleaseDirectory = 'release')
 $ErrorActionPreference = 'Stop'
 $project = $PSScriptRoot
 $buildRoot = Join-Path $project 'build\installer'
@@ -14,8 +14,9 @@ if (!(Test-Path -LiteralPath $archive)) {
 }
 if ((Get-FileHash -LiteralPath $archive).Hash -ne $toolHash) { throw 'NSIS 压缩包 SHA256 不匹配' }
 if (!(Test-Path -LiteralPath $nsis)) { Expand-Archive -LiteralPath $archive -DestinationPath $toolRoot }
-if (!$SkipBuild) { & (Join-Path $project '构建.ps1'); if (!$?) { throw '程序构建失败' } }
-$release = Join-Path $project 'release'
+$release = [IO.Path]::GetFullPath((Join-Path $project $ReleaseDirectory))
+if (!$release.StartsWith($project+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) { throw '发布目录必须在本工程内' }
+if (!$SkipBuild) { & (Join-Path $project '构建.ps1') -OutputDirectory $ReleaseDirectory; if (!$?) { throw '程序构建失败' } }
 foreach ($name in @('SerialStudio.exe','Qt6Core.dll','Qt6Quick.dll','Qt6SerialPort.dll','Qt6Multimedia.dll','platforms\qwindows.dll','qt.conf','终端指令辅助说明.md','catalog\terminal_commands.json','指令库更新说明.md')) {
     if (!(Test-Path -LiteralPath (Join-Path $release $name))) { throw "缺少发布文件：$name" }
 }

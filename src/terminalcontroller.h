@@ -22,6 +22,10 @@ class TerminalController : public QObject {
     Q_PROPERTY(bool embedded READ embedded NOTIFY changed)
     Q_PROPERTY(QString connectionSummary READ connectionSummary NOTIFY changed)
     Q_PROPERTY(QString transport READ transport NOTIFY changed)
+    Q_PROPERTY(QString sessionId READ sessionId NOTIFY changed)
+    Q_PROPERTY(QString targetTitle READ targetTitle NOTIFY changed)
+    Q_PROPERTY(bool canReopen READ canReopen NOTIFY changed)
+    Q_PROPERTY(QVariantMap targetSelection READ targetSelection NOTIFY changed)
     Q_PROPERTY(int catalogRevision READ catalogRevision NOTIFY catalogChanged)
 public:
     explicit TerminalController(QObject *parent=nullptr);
@@ -36,6 +40,12 @@ public:
     bool embedded() const {return m_embedded;}
     QString connectionSummary() const {return m_connectionSummary;}
     QString transport() const {return m_transport;}
+    QString sessionId() const {return active()?m_sessionId:QString();}
+    QString targetTitle() const {return m_targetTitle;}
+    bool canReopen() const {return m_lastMode>=0 && !active();}
+    int lastMode() const {return m_lastMode;}
+    QVariantMap lastConfig() const {return m_lastConfig;}
+    QVariantMap targetSelection() const;
     int catalogRevision() const {return m_catalogRevision;}
     void setCatalog(CommandCatalog *catalog);
     Q_INVOKABLE void close();
@@ -54,6 +64,7 @@ signals:
 private:
     bool fail(const QString &message);
     bool dispatch(const QString &kind,const QString &value);
+    void recordTarget(int mode,const QVariantMap &config,const QString &target);
     void refresh();
     QProcess m_input;
     AdbDiscovery m_adb;
@@ -72,4 +83,8 @@ private:
     QString m_status=QStringLiteral("尚未打开交互终端");
     QString m_connectionSummary;
     QString m_transport;
+    QString m_sessionId;
+    QString m_targetTitle;
+    int m_lastMode=-1;
+    QVariantMap m_lastConfig;
 };

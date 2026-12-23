@@ -59,6 +59,30 @@ private slots:
         DataWorkspace workspace;QVERIFY(workspace.openFile(QUrl::fromLocalFile(file.fileName()),"json"));
         QVERIFY(workspace.text().size()<33000);QCOMPARE(workspace.fields(),QStringList{"value"});
     }
+    void sampleTrialDoesNotReplaceLiveRules()
+    {
+        DataWorkspace live, offline;
+        QVERIFY(live.configure("binary",R"([{"name":"原值","offset":0,"type":"u8"}])"));
+        live.ingest(QByteArray::fromHex("07"));
+        const auto sample=QByteArray::fromHex("09c4");
+        const auto schema=QStringLiteral(R"([{"name":"温度","offset":0,"type":"u16","endian":"be","scale":0.01}])");
+        QVERIFY(offline.openSample(sample,"temp-frame.bin",false));
+        QCOMPARE(offline.samplePacket().value("hex").toString(),QStringLiteral("09 C4"));
+        const auto preview=live.previewFields(sample,schema,false);
+        QVERIFY(preview.value("ok").toBool());
+        const auto field=preview.value("fields").toList().first().toMap();
+        QCOMPARE(field.value("raw").toDouble(),2500.0);
+        QCOMPARE(field.value("value").toDouble(),25.0);
+        QCOMPARE(field.value("length").toInt(),2);
+        QVERIFY(offline.trialSample(schema));
+        QVERIFY(!offline.previewFields(sample.left(1),schema,false).value("ok").toBool());
+        QVERIFY(offline.openSample(sample,"前缀",true));
+        QVERIFY(!offline.trialSample(schema));
+        QVERIFY(live.enabled());
+        live.ingest(QByteArray::fromHex("08"));
+        QCOMPARE(live.samples().size(),2);
+        QCOMPARE(live.fields(),QStringList{QStringLiteral("原值")});
+    }
 };
 QTEST_GUILESS_MAIN(DataTests)
 #include "data_tests.moc"

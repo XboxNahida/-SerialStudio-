@@ -1,7 +1,21 @@
 #include "terminalscreen.h"
 #include <QHash>
 #include <algorithm>
+#include <array>
 #include <limits>
+
+namespace {
+// 仅替换标准 16 色。扩展索引色和前台程序设置的 RGB 保持原值。
+constexpr std::array<QRgb,16> darkPalette={
+    0xff354252,0xffef8895,0xff81caa0,0xffe6bf77,0xff83abf2,0xffc7a6e4,0xff78c9ca,0xffd9e3ed,
+    0xff8292a5,0xffffa4ab,0xff9ee4b6,0xfff3d49a,0xffa4c4fc,0xffdbbcef,0xff98e0df,0xfff7f9fc};
+constexpr std::array<QRgb,16> lightPalette={
+    0xff25384c,0xff9e3449,0xff26684b,0xff87530c,0xff355d9f,0xff754f92,0xff246a73,0xff53657b,
+    0xff65788d,0xffa73552,0xff2d7153,0xff825517,0xff3f65a5,0xff825699,0xff286b70,0xff36485a};
+VTermColor rgb(QColor color) {
+    VTermColor value;vterm_color_rgb(&value,color.red(),color.green(),color.blue());return value;
+}
+}
 
 TerminalScreen::TerminalScreen(QObject *parent):QObject(parent) {
     m_terminal=vterm_new(m_rows,m_columns);
@@ -11,13 +25,29 @@ TerminalScreen::TerminalScreen(QObject *parent):QObject(parent) {
     vterm_screen_enable_altscreen(m_screen,1);
     vterm_screen_enable_reflow(m_screen,true);
     vterm_output_set_callback(m_terminal,[](const char *data,size_t length,void *user){
-        emit static_cast<TerminalScreen*>(user)->output(QByteArray(data,qsizetype(length)));
+        auto *self=static_cast<TerminalScreen*>(user);
+        if(self->m_batchedOutput)self->m_batchedOutput->append(data,qsizetype(length));
+        else emit self->output(QByteArray(data,qsizetype(length)));
     },this);
-    VTermColor fg,bg;vterm_color_rgb(&fg,224,230,238);vterm_color_rgb(&bg,18,22,30);
-    vterm_screen_set_default_colors(m_screen,&fg,&bg);
+    setLightTheme(false);
     vterm_screen_reset(m_screen,1);
 }
 TerminalScreen::~TerminalScreen(){vterm_free(m_terminal);}
+void TerminalScreen::setLightTheme(bool light) {
+    if(m_foreground.isValid() && m_lightTheme==light)return;
+    m_lightTheme=light;
+    m_foreground=QColor::fromRgb(light?0xff1c2b40:0xffe6edf5);
+    m_background=QColor::fromRgb(light?0xfff7fafc:0xff0d1723);
+    const auto fg=rgb(m_foreground),bg=rgb(m_background);
+    vterm_screen_set_default_colors(m_screen,&fg,&bg);
+    auto *state=vterm_obtain_state(m_terminal);
+    const auto &palette=light?lightPalette:darkPalette;
+    for(size_t i=0;i<palette.size();++i){
+        const auto color=rgb(QColor::fromRgb(palette[i]));
+        vterm_state_set_palette_color(state,int(i),&color);
+    }
+    emit changed();
+}
 void TerminalScreen::feed(const QByteArray &bytes) {
     vterm_input_write(m_terminal,bytes.constData(),size_t(bytes.size()));
     vterm_screen_flush_damage(m_screen);emit changed();
@@ -30,7 +60,14 @@ void TerminalScreen::resize(int columns,int rows) {
     vterm_set_size(m_terminal,rows,columns);emit sizeChanged(columns,rows);emit changed();
 }
 void TerminalScreen::reset() {
-    emit contentsReset();m_firstLine=0;m_history.clear();m_offset=0;vterm_screen_reset(m_screen,1);emit changed();
+    emit contentsReset();
+    m_firstLine=0;m_history.clear();m_offset=0;
+    auto *state=vterm_obtain_state(m_terminal);
+    VTermValue off{};off.boolean=false;
+    if(m_alternate)vterm_state_set_termprop(state,VTERM_PROP_ALTSCREEN,&off);
+    vterm_state_set_termprop(state,VTERM_PROP_REVERSE,&off);
+    vterm_screen_reset(m_screen,1);vterm_state_get_cursorpos(state,&m_cursor);
+    emit changed();
 }
 void TerminalScreen::clearDisplay() {
     // 只在本地模拟器擦除画面，保留光标、交互模式及子进程。
@@ -38,7 +75,15 @@ void TerminalScreen::clearDisplay() {
     feed("\x1b[2J");
 }
 void TerminalScreen::scroll(int lines) {
-    m_offset=m_alternate?0:qBound(0,m_offset+lines,historySize());emit changed();
+    const auto offset=m_alternate?0:int(qBound(qint64(0),qint64(m_offset)+lines,qint64(historySize())));
+    if(offset==m_offset)return;
+    m_offset=offset;emit changed();
+}
+void TerminalScreen::revealLine(qint64 row) {
+    if(row<visibleBufferStart() || row>=liveTop()+m_rows || m_alternate)return;
+    if(row>=viewportTop() && row<viewportTop()+m_rows && m_offset)return;
+    const int offset=int(qBound(qint64(0),liveTop()-row+m_rows/3,qint64(historySize())));
+    scroll(offset-m_offset);
 }
 int TerminalScreen::moveCursor(VTermPos pos,VTermPos,int visible,void *user) {
     auto *self=static_cast<TerminalScreen*>(user);self->m_cursor=pos;self->m_visible=visible!=0;return 1;
@@ -67,7 +112,7 @@ VTermScreenCell TerminalScreen::cell(int row,int column) const {
     return absoluteCell(viewportTop()+row,column);
 }
 VTermScreenCell TerminalScreen::absoluteCell(qint64 row,int column) const {
-    VTermScreenCell result{};
+    VTermScreenCell result{};result.fg.type=VTERM_COLOR_DEFAULT_FG;result.bg.type=VTERM_COLOR_DEFAULT_BG;
     if(row<m_firstLine || row>=m_firstLine+historySize()+m_rows || column<0 || column>=m_columns)return result;
     const auto absolute=row-m_firstLine;
     if(absolute<historySize()) {
@@ -88,12 +133,44 @@ QString TerminalScreen::lineText(int row) const {
     while(result.endsWith(' '))result.chop(1);
     return result;
 }
+QList<TerminalScreen::Match> TerminalScreen::findMatches(const QString &query,qint64 firstRow) const {
+    QList<Match> matches;
+    if(query.isEmpty())return matches;
+    QList<int> columns;
+    columns.reserve(m_columns);
+    for(qint64 row=qMax(firstRow,visibleBufferStart());row<liveTop()+m_rows;++row){
+        QString line;
+        line.reserve(m_columns);
+        columns.clear();
+        for(int column=0;column<m_columns;++column){
+            const auto value=absoluteCell(row,column);
+            if(value.chars[0]==std::numeric_limits<uint32_t>::max())continue;
+            auto part=value.attrs.conceal?QString():text(value);
+            if(part.isEmpty())part=QStringLiteral(" ");
+            line+=part;
+            for(qsizetype i=0;i<part.size();++i)columns.append(column);
+        }
+        while(line.endsWith(' '))line.chop(1);
+        for(qsizetype start=0;;){
+            const auto found=line.indexOf(query,start,Qt::CaseInsensitive);
+            if(found<0)break;
+            start=found+query.size();
+            matches.append({row,columns.at(found),columns.at(start-1)});
+        }
+    }
+    return matches;
+}
 QVariantList TerminalScreen::cells() const {
     QVariantList result;result.reserve(m_rows*m_columns);
     for(int row=0;row<m_rows;++row)for(int column=0;column<m_columns;++column){
         auto value=cell(row,column);if(value.chars[0]==std::numeric_limits<uint32_t>::max())continue;
-        vterm_screen_convert_color_to_rgb(m_screen,&value.fg);vterm_screen_convert_color_to_rgb(m_screen,&value.bg);
-        QColor fg(value.fg.rgb.red,value.fg.rgb.green,value.fg.rgb.blue),bg(value.bg.rgb.red,value.bg.rgb.green,value.bg.rgb.blue);
+        const auto color=[this](VTermColor value,const QColor &fallback){
+            // 历史中的默认色仍保留 libvterm 的标记，不使用存档时的 RGB。
+            if(value.type&VTERM_COLOR_DEFAULT_MASK)return fallback;
+            vterm_screen_convert_color_to_rgb(m_screen,&value);
+            return QColor(value.rgb.red,value.rgb.green,value.rgb.blue);
+        };
+        QColor fg=color(value.fg,m_foreground),bg=color(value.bg,m_background);
         if(value.attrs.reverse)std::swap(fg,bg);
         result.append(QVariantMap{{"row",row},{"column",column},{"text",value.attrs.conceal?QString():text(value)},
             {"width",qMax(1,int(value.width))},{"foreground",fg},{"background",bg},{"bold",bool(value.attrs.bold)},
@@ -110,7 +187,10 @@ QString TerminalScreen::absoluteSelection(qint64 startRow,int startColumn,qint64
     for(qint64 row=startRow;row<=endRow;++row){
         QString line;
         for(int column=row==startRow?qMax(0,startColumn):0;column<=(row==endRow?qMin(endColumn,m_columns-1):m_columns-1);++column){
-            const auto value=absoluteCell(row,column);const auto part=text(value);line+=part.isEmpty()?(value.chars[0]==0?QString(" "):QString()):part;
+            const auto value=absoluteCell(row,column);
+            if(value.chars[0]==std::numeric_limits<uint32_t>::max())continue;
+            const auto part=value.attrs.conceal?QString():text(value);
+            line+=part.isEmpty()?QStringLiteral(" "):part;
         }
         while(line.endsWith(' '))line.chop(1);
         lines.append(line);
@@ -131,7 +211,14 @@ void TerminalScreen::key(int key,int modifiers,const QString &text) {
     emit changed();
 }
 void TerminalScreen::paste(const QString &text) {
+    if(text.isEmpty())return;
+    QByteArray outputBytes;
+    outputBytes.reserve(text.size());
+    m_batchedOutput=&outputBytes;
     m_offset=0;vterm_keyboard_start_paste(m_terminal);
     for(const auto scalar:text.toUcs4())vterm_keyboard_unichar(m_terminal,scalar,VTERM_MOD_NONE);
-    vterm_keyboard_end_paste(m_terminal);emit changed();
+    vterm_keyboard_end_paste(m_terminal);
+    m_batchedOutput=nullptr;
+    if(!outputBytes.isEmpty())emit output(outputBytes);
+    emit changed();
 }
